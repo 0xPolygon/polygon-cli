@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/forkid"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/event"
 	ethp2p "github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/dnsdisc"
 	"github.com/ethereum/go-ethereum/p2p/enode"
@@ -375,34 +376,15 @@ var SensorCmd = &cobra.Command{
 			}
 		}
 
-		// Runs before the database closes. Drop events stop being read before the
-		// server stops, so the disconnects it makes while stopping are recorded as
-		// the sensor stopping rather than as the peers' own reason.
+		// Runs before the database closes.
 		defer func() {
-			sub.Unsubscribe()
 			conns.Close()
-			stopServer(&server)
-			if !inputSensorParams.ShouldWritePeerMessages && !inputSensorParams.ShouldWritePeerSessions {
+			if !db.ShouldWritePeerMessages() && !db.ShouldWritePeerSessions() {
+				sub.Unsubscribe()
+				stopServer(&server)
 				return
 			}
-			// stopServer gives up after a timeout, so wait for the connections
-			// themselves: each records its last traffic window and session as it
-			// finishes, and anything recorded after the database closes is lost.
-			if n := conns.WaitForPeers(peerShutdownTimeout); n > 0 {
-				log.Warn().Int64("peers", n).Msg("Peers still connected at shutdown; their last traffic and sessions won't be written")
-			}
-			// Drops received before the server began stopping keep their reason.
-			for drained := false; !drained; {
-				select {
-				case event := <-events:
-					writeDroppedSession(event)
-				default:
-					drained = true
-				}
-			}
-			for _, session := range conns.EndedSessions() {
-				db.WritePeerSession(ctx, session)
-			}
+			shutdownPeers(&server, conns, sub, events, writeDroppedSession, db)
 		}()
 
 		ticker := time.NewTicker(2 * time.Second)
@@ -472,9 +454,59 @@ func writePeers(peers []*ethp2p.Peer) {
 	}
 }
 
-// peerShutdownTimeout bounds how long shutdown waits for peer connections to
-// finish after the p2p server has stopped.
+// peerShutdownTimeout bounds how long shutdown waits, after the p2p server has
+// stopped, for peer connections to finish and for their drop events.
 const peerShutdownTimeout = 5 * time.Second
+
+// shutdownPeers stops the p2p server while still recording peer traffic and
+// sessions. Drop events keep being handled until every connection has finished
+// and every session has had its drop event, so a peer that leaves on its own
+// during shutdown keeps its reason, and the disconnects the sensor makes are
+// recorded as the sensor stopping. A second interrupt cuts the wait short.
+func shutdownPeers(server *ethp2p.Server, conns *p2p.Conns, sub event.Subscription,
+	events <-chan *ethp2p.PeerEvent, writeDroppedSession func(*ethp2p.PeerEvent), db database.Database) {
+	conns.BeginShutdown()
+
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		for {
+			select {
+			case e := <-events:
+				writeDroppedSession(e)
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	conns.DisconnectAll()
+	stopServer(server)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	running, held := conns.WaitForPeers(ctx, peerShutdownTimeout)
+	if running > 0 || held > 0 {
+		log.Warn().Int64("running", running).Int("waiting_for_drop", held).
+			Msg("Peers still disconnecting at shutdown; their last traffic and sessions may not be written")
+	}
+
+	close(done)
+	<-exited
+	sub.Unsubscribe()
+	for drained := false; !drained; {
+		select {
+		case e := <-events:
+			writeDroppedSession(e)
+		default:
+			drained = true
+		}
+	}
+	for _, session := range conns.EndedSessions() {
+		db.WritePeerSession(context.Background(), session)
+	}
+}
 
 // stopServer stops the p2p server with a timeout to avoid hanging on shutdown.
 // This is necessary because go-ethereum's discovery shutdown can deadlock.

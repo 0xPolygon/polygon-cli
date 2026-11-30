@@ -555,6 +555,10 @@ direction:
   messages are read and written, so the status handshake and message codes the
   sensor has no handler for (`Unknown(0x0b)`) are counted too.
 
+Counting is lock-free (atomic counters per direction and message code), so a
+message counted while a window is being written can have its packet and its
+bytes land in adjacent windows; nothing is lost or counted twice.
+
 Every `--peer-messages-interval` (1m) the sensor writes each connected peer's
 counts since its previous write, one row per message name and direction, and
 writes the remainder when the peer disconnects. A connection's windows are
@@ -570,21 +574,26 @@ So a silent peer has no rows, which looks the same as no peer. `peer_sessions`
 tells them apart: one row per connection, written when it ends, with its
 connect and disconnect times and how it ended:
 
-- `sensor`: the sensor's handler returned an error (a message it rejected).
-  `reason` is that error.
+- `sensor`: the sensor's handler rejected a message and returned an error.
+  `reason` is that error. A failed write to the peer is not the sensor's doing.
 - `peer`: the peer sent a devp2p disconnect. `reason` is its disconnect reason,
   or `unknown disconnect reason N` for a code devp2p doesn't name.
-- `network`: the connection closed or timed out without a disconnect message,
-  so either side may have caused it.
+- `network`: the connection closed, timed out or failed a write without a
+  disconnect message, so either side may have caused it.
 
 The reason comes from the p2p server's drop event, which follows the eth
 protocol's return, so the session is held until then. The sensor ended a session
 only if the reason is its own handler's error: a handler that fails because the
-peer had already gone reports the peer's reason instead. Sessions open when the
-sensor stops are written as ended by the sensor with reason `sensor stopped`:
-on shutdown the sensor stops the p2p server, waits up to 5s for the connections
-to finish, records the drops it had already been told about with their own
-reason, and writes the rest before the database closes.
+peer had already gone reports the peer's reason instead.
+
+On shutdown the sensor disconnects its peers with `client quitting` and stops
+the p2p server, and keeps recording drops until every connection has finished
+and every session has its drop event (up to 5s; a second interrupt cuts it
+short). Sessions the sensor ended this way are written as ended by the sensor
+with reason `sensor stopped`; a peer that leaves on its own during shutdown
+keeps its reason. Anything still unresolved is then written before the database
+closes: as `sensor stopped` if it ended during shutdown, otherwise from the
+protocol's own error, or `no drop event`.
 Sent counts are taken when the write is attempted. Both tables are off by default
 (`--write-peer-messages`, `--write-peer-sessions`).
 

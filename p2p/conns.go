@@ -133,6 +133,15 @@ type Conns struct {
 	// running counts eth protocol connections that haven't finished, including
 	// ones still in the status exchange (see WaitForPeers).
 	running atomic.Int64
+
+	// stopping is set, and stoppingAt holds its time.Time, once shutdown has
+	// begun (see BeginShutdown).
+	stopping   atomic.Bool
+	stoppingAt atomic.Value
+
+	// changed wakes WaitForPeers when a connection finishes or a held session
+	// gets its drop event.
+	changed chan struct{}
 }
 
 // setConnsDefaults sets default values for any unset options.
@@ -192,6 +201,7 @@ func NewConns(opts ConnsOptions) *Conns {
 		txValidator:                opts.TxValidator,
 		metrics:                    newMetrics(),
 		ended:                      newEndedSessions(),
+		changed:                    make(chan struct{}, 1),
 	}
 
 	for i := 0; i < opts.BroadcastWorkers; i++ {

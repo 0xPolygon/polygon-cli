@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,14 +22,14 @@ func key(direction Direction, name string) database.PeerMessageKey {
 
 // TestTrafficRWCountsEveryWireMessage checks that packets and payload bytes are
 // counted in both directions, including codes the sensor has no handler for.
-func TestTrafficRWCountsEveryWireMessage(t *testing.T) {
+func TestConnRWCountsEveryWireMessage(t *testing.T) {
 	local, remote := ethp2p.MsgPipe()
 	t.Cleanup(func() {
 		_ = local.Close()
 		_ = remote.Close()
 	})
 	traffic := newPeerTraffic(time.Now())
-	rw := &trafficRW{MsgReadWriter: local, traffic: traffic}
+	rw := &connRW{MsgReadWriter: local, traffic: traffic}
 
 	go func() {
 		_ = ethp2p.Send(remote, eth.GetBlockHeadersMsg, []uint64{1, 2})
@@ -209,7 +210,7 @@ func TestFinishWritesLastWindowAndCompletesSessionOnDrop(t *testing.T) {
 			peerURL:     node.URLv4(),
 			version:     69,
 			connectedAt: connectedAt,
-			messages:    &PeerMessages{window: newPeerTraffic(connectedAt)},
+			messages:    NewPeerMessages(newPeerTraffic(connectedAt)),
 			statusDone:  true,
 		}
 		c.messages.window.addPacket(MsgReceived, eth.StatusMsg, 10)
@@ -256,21 +257,35 @@ func TestCountMsgFeedsTraffic(t *testing.T) {
 	}
 }
 
-// TestEndedSessionsAtShutdown checks that sessions still waiting for a drop
-// event when the sensor stops are returned as ended by the sensor, once.
+// TestEndedSessionsAtShutdown checks the sessions still waiting for a drop
+// event when shutdown finishes: those that ended after shutdown began are
+// returned as ended by the sensor stopping, earlier ones from their own error,
+// and each only once.
 func TestEndedSessionsAtShutdown(t *testing.T) {
 	conns := &Conns{ended: newEndedSessions()}
 	node := testNode(t)
-	conns.ended.add(database.PeerSession{NodeID: node.ID().String()}, io.EOF)
-	conns.ended.add(database.PeerSession{NodeID: testNode(t).ID().String()}, io.EOF)
+	before := time.Now().Add(-time.Minute)
+	conns.ended.add(database.PeerSession{NodeID: testNode(t).ID().String(), DisconnectedAt: before}, errors.New("bad block"))
+	conns.ended.add(database.PeerSession{NodeID: testNode(t).ID().String(), DisconnectedAt: before}, nil)
+	conns.BeginShutdown()
+	conns.ended.add(database.PeerSession{NodeID: node.ID().String(), DisconnectedAt: time.Now()}, io.EOF)
+	conns.ended.add(database.PeerSession{NodeID: testNode(t).ID().String(), DisconnectedAt: time.Now()}, io.EOF)
 
-	sessions := conns.EndedSessions()
-	if len(sessions) != 2 {
-		t.Fatalf("sessions = %d, want 2", len(sessions))
+	got := map[string]int{}
+	for _, s := range conns.EndedSessions() {
+		got[s.Initiator+"/"+s.Reason]++
 	}
-	for _, s := range sessions {
-		if s.Initiator != database.SessionInitiatorSensor || s.Reason != SessionReasonSensorStopped {
-			t.Fatalf("session = %+v", s)
+	want := map[string]int{
+		database.SessionInitiatorSensor + "/" + SessionReasonSensorStopped: 2,
+		database.SessionInitiatorSensor + "/bad block":                     1,
+		database.SessionInitiatorNetwork + "/" + SessionReasonNoDropEvent:  1,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("sessions = %v, want %v", got, want)
+	}
+	for k, n := range want {
+		if got[k] != n {
+			t.Fatalf("sessions = %v, want %v", got, want)
 		}
 	}
 	if len(conns.EndedSessions()) != 0 {
@@ -281,12 +296,135 @@ func TestEndedSessionsAtShutdown(t *testing.T) {
 	}
 }
 
+// TestPeerDroppedDuringShutdown checks that once shutdown has begun the
+// sensor's own "client quitting" disconnect is recorded as the sensor stopping,
+// while a peer that leaves for its own reason keeps it, and that before
+// shutdown "client quitting" is the peer's.
+func TestPeerDroppedDuringShutdown(t *testing.T) {
+	conns := &Conns{ended: newEndedSessions()}
+	a, b, c := testNode(t), testNode(t), testNode(t)
+	quitting := ethp2p.DiscQuitting.Error()
+
+	conns.ended.add(database.PeerSession{NodeID: a.ID().String()}, io.EOF)
+	if s, _ := conns.PeerDropped(a.ID(), quitting); s.Initiator != database.SessionInitiatorPeer || s.Reason != quitting {
+		t.Fatalf("before shutdown: %+v", s)
+	}
+
+	conns.BeginShutdown()
+	conns.ended.add(database.PeerSession{NodeID: b.ID().String()}, io.EOF)
+	conns.ended.add(database.PeerSession{NodeID: c.ID().String()}, io.EOF)
+	if s, _ := conns.PeerDropped(b.ID(), quitting); s.Initiator != database.SessionInitiatorSensor || s.Reason != SessionReasonSensorStopped {
+		t.Fatalf("sensor's disconnect: %+v", s)
+	}
+	tooMany := ethp2p.DiscTooManyPeers.Error()
+	if s, _ := conns.PeerDropped(c.ID(), tooMany); s.Initiator != database.SessionInitiatorPeer || s.Reason != tooMany {
+		t.Fatalf("peer leaving during shutdown: %+v", s)
+	}
+}
+
+// TestFinishSessionEndsWithLastWindow checks that a session never ends before
+// its last traffic window, even when a flush took a window after finish read
+// the time.
+func TestFinishSessionEndsWithLastWindow(t *testing.T) {
+	db := &trafficDB{Database: database.NoDatabase()}
+	conns := &Conns{conns: make(map[string]*conn), ended: newEndedSessions()}
+	node := testNode(t)
+	traffic := newPeerTraffic(time.Now())
+	c := &conn{
+		node:        node,
+		db:          db,
+		conns:       conns,
+		peer:        ethp2p.NewPeer(node.ID(), "x", nil),
+		connectedAt: time.Now(),
+		messages:    NewPeerMessages(traffic),
+		statusDone:  true,
+	}
+	later := time.Now().Add(time.Second)
+	if _, ok := traffic.take(later, false); !ok {
+		t.Fatal("flush took no window")
+	}
+	c.finish(context.Background(), io.EOF)
+	session, ok := conns.PeerDropped(node.ID(), "EOF")
+	if !ok || len(db.windows) != 1 {
+		t.Fatalf("session %v, windows %v", ok, db.windows)
+	}
+	if session.DisconnectedAt.Before(db.windows[0].End) {
+		t.Fatalf("session ends %v, before its last window ends %v", session.DisconnectedAt, db.windows[0].End)
+	}
+}
+
+// TestWriteErrorIsNeverTheSensors checks that a handler returning a failed
+// write, which the p2p server also reports as the drop reason, is credited to
+// the network rather than the sensor.
+func TestWriteErrorIsNeverTheSensors(t *testing.T) {
+	local, remote := ethp2p.MsgPipe()
+	_ = remote.Close()
+	t.Cleanup(func() { _ = local.Close() })
+	rw := &connRW{MsgReadWriter: local}
+	err := ethp2p.Send(rw, eth.BlockHeadersMsg, []byte{1})
+	var werr *writeError
+	if !errors.As(err, &werr) {
+		t.Fatalf("write error = %v, want a writeError", err)
+	}
+	if got := disconnectInitiator(err, err.Error()); got != database.SessionInitiatorNetwork {
+		t.Fatalf("initiator = %q, want network", got)
+	}
+}
+
+// TestPeerTrafficConcurrentCountsAreKept checks that counts made while windows
+// are being taken all land in some window.
+func TestPeerTrafficConcurrentCountsAreKept(t *testing.T) {
+	traffic := newPeerTraffic(time.Unix(1_000, 0))
+	const writers, each = 8, 2_000
+	var wg sync.WaitGroup
+	for range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range each {
+				traffic.addPacket(MsgReceived, eth.TransactionsMsg, 3)
+				traffic.addMessages(MsgReceived, "Transactions", 2)
+				traffic.addPacket(MsgSent, 0x40, 1)
+			}
+		}()
+	}
+	var total, other database.MessageCounts
+	end := time.Unix(1_000, 0)
+	collect := func(final bool) {
+		end = end.Add(time.Millisecond)
+		w, ok := traffic.take(end, final)
+		if !ok {
+			return
+		}
+		tx := w.Counts[key(MsgReceived, "Transactions")]
+		total.Messages += tx.Messages
+		total.Packets += tx.Packets
+		total.Bytes += tx.Bytes
+		other.Packets += w.Counts[key(MsgSent, "Unknown(0x40)")].Packets
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+			collect(false)
+		}
+	}
+	collect(true)
+	n := uint64(writers * each)
+	if total != (database.MessageCounts{Messages: 2 * n, Packets: n, Bytes: 3 * n}) || other.Packets != n {
+		t.Fatalf("totals = %+v, other packets = %d, want %d of each", total, other.Packets, n)
+	}
+}
+
 // TestNoTrafficWhenPeerMessagesOff checks that a connection without a traffic
 // counter (peer messages off) still counts messages for metrics and writes no
 // window when it ends.
 func TestNoTrafficWhenPeerMessagesOff(t *testing.T) {
 	c := newTestConn(&recordRW{}, sharedTestConns(t, false))
-	c.messages = NewPeerMessages()
+	c.messages = NewPeerMessages(nil)
 	c.statusDone = true
 	c.countMsgReceived("NewBlockHashes", 1)
 	c.countMsgSent("GetBlockHeaders", 1)
@@ -301,21 +439,32 @@ func TestNoTrafficWhenPeerMessagesOff(t *testing.T) {
 	}
 }
 
-// TestWaitForPeers checks that shutdown waits for running connections and
-// reports the ones still running when it gives up.
+// TestWaitForPeers checks that shutdown waits for running connections and held
+// sessions, and reports what is left when it gives up or is interrupted.
 func TestWaitForPeers(t *testing.T) {
-	conns := &Conns{}
+	conns := &Conns{ended: newEndedSessions(), changed: make(chan struct{}, 1)}
+	node := testNode(t)
 	conns.running.Add(2)
+	conns.ended.add(database.PeerSession{NodeID: node.ID().String()}, io.EOF)
 	go func() {
 		time.Sleep(20 * time.Millisecond)
-		conns.running.Add(-1)
+		conns.peerFinished()
+		conns.PeerDropped(node.ID(), "EOF")
 	}()
 	// One connection never finishes, so the first wait runs to its timeout.
-	if n := conns.WaitForPeers(200 * time.Millisecond); n != 1 {
-		t.Fatalf("still running = %d, want 1", n)
+	if running, held := conns.WaitForPeers(context.Background(), 200*time.Millisecond); running != 1 || held != 0 {
+		t.Fatalf("left = %d running, %d held, want 1, 0", running, held)
 	}
-	conns.running.Add(-1)
-	if n := conns.WaitForPeers(time.Second); n != 0 {
-		t.Fatalf("still running = %d, want 0", n)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	began := time.Now()
+	if running, _ := conns.WaitForPeers(ctx, time.Minute); running != 1 || time.Since(began) > time.Second {
+		t.Fatalf("an interrupted wait returned %d running after %v", running, time.Since(began))
+	}
+
+	go conns.peerFinished()
+	if running, held := conns.WaitForPeers(context.Background(), time.Minute); running != 0 || held != 0 {
+		t.Fatalf("left = %d running, %d held, want none", running, held)
 	}
 }

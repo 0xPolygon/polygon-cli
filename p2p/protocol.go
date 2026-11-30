@@ -143,17 +143,16 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 		Length:  protocolLengths[version],
 		Run: func(p *ethp2p.Peer, rw ethp2p.MsgReadWriter) error {
 			opts.Conns.running.Add(1)
-			defer opts.Conns.running.Add(-1)
+			defer opts.Conns.peerFinished()
 
 			peerURL := p.Node().URLv4()
 			connectedAt := time.Now()
-			// Count traffic only when it will be written: the counters take a lock on
-			// every packet to every peer.
+			// Count traffic only when it will be written.
 			var traffic *peerTraffic
 			if opts.Database.ShouldWritePeerMessages() {
 				traffic = newPeerTraffic(connectedAt)
-				rw = &trafficRW{MsgReadWriter: rw, traffic: traffic}
 			}
+			rw = &connRW{MsgReadWriter: rw, traffic: traffic}
 			c := &conn{
 				sensorID:                   opts.SensorID,
 				node:                       p.Node(),
@@ -173,7 +172,7 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 				shouldBroadcastBlockHashes: opts.ShouldBroadcastBlockHashes,
 				knownTxs:                   ds.NewBloomSet(opts.Conns.knownTxsBloom),
 				knownBlocks:                ds.NewBoundedSet[common.Hash](opts.Conns.knownBlocksMax),
-				messages:                   &PeerMessages{window: traffic},
+				messages:                   NewPeerMessages(traffic),
 				txAnnounce:                 make(chan []common.Hash),
 				blockAnnounce:              make(chan NewBlockHashesPacket, maxQueuedBlockAnns),
 				closeCh:                    make(chan struct{}),
@@ -392,7 +391,7 @@ func (c *conn) readStatus68(packet *StatusPacket68) error {
 	if err := msg.Decode(&status); err != nil {
 		return err
 	}
-	c.messages.window.addMessages(MsgReceived, status.Name(), 1)
+	c.countMsgReceived(status.Name(), 1)
 
 	if status.NetworkID != packet.NetworkID {
 		return fmt.Errorf("network ID mismatch: %d (!= %d)", status.NetworkID, packet.NetworkID)
@@ -426,7 +425,7 @@ func (c *conn) readStatus69(packet *BorStatusPacket69) error {
 	if err := msg.Decode(&status); err != nil {
 		return err
 	}
-	c.messages.window.addMessages(MsgReceived, status.Name(), 1)
+	c.countMsgReceived(status.Name(), 1)
 
 	if status.NetworkID != packet.NetworkID {
 		return fmt.Errorf("network ID mismatch: %d (!= %d)", status.NetworkID, packet.NetworkID)

@@ -158,14 +158,15 @@ type PeerMessages struct {
 	PacketsSent     MessageCount
 
 	// window holds the same item counts by message name, together with the
-	// wire packets and bytes counted by trafficRW, since the last database
+	// wire packets and bytes counted by connRW, since the last database
 	// flush. Nil when peer messages aren't being written.
 	window *peerTraffic
 }
 
-// NewPeerMessages creates a new PeerMessages instance.
-func NewPeerMessages() *PeerMessages {
-	return &PeerMessages{}
+// NewPeerMessages creates a new PeerMessages instance. window, if non-nil,
+// also receives every count for the database (see peerTraffic).
+func NewPeerMessages(window *peerTraffic) *PeerMessages {
+	return &PeerMessages{window: window}
 }
 
 // IncrementReceived increments the received message count.
