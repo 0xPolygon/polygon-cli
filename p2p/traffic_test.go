@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	ethp2p "github.com/ethereum/go-ethereum/p2p"
@@ -28,8 +29,8 @@ func TestConnRWCountsEveryWireMessage(t *testing.T) {
 		_ = local.Close()
 		_ = remote.Close()
 	})
-	traffic := newPeerTraffic(time.Now())
-	rw := &connRW{MsgReadWriter: local, traffic: traffic}
+	traffic := newRecordingPeerMessages(time.Now())
+	rw := &connRW{MsgReadWriter: local, messages: traffic}
 
 	go func() {
 		_ = ethp2p.Send(remote, eth.GetBlockHeadersMsg, []uint64{1, 2})
@@ -84,10 +85,10 @@ func TestConnRWCountsEveryWireMessage(t *testing.T) {
 // since the previous one and starts the next window where it ended.
 func TestPeerTrafficWindowsAreContiguous(t *testing.T) {
 	t0 := time.Unix(1_000, 0)
-	traffic := newPeerTraffic(t0)
-	traffic.addMessages(MsgReceived, "NewPooledTransactionHashes", 5)
+	traffic := newRecordingPeerMessages(t0)
+	traffic.IncrementReceived("NewPooledTransactionHashes", 5)
 	traffic.addPacket(MsgReceived, eth.NewPooledTransactionHashesMsg, 200)
-	traffic.addMessages(MsgReceived, "NewPooledTransactionHashes", 2)
+	traffic.IncrementReceived("NewPooledTransactionHashes", 2)
 
 	t1 := t0.Add(time.Minute)
 	first, ok := traffic.take(t1, false)
@@ -112,8 +113,8 @@ func TestPeerTrafficWindowsAreContiguous(t *testing.T) {
 // final take always returns the remainder, and nothing is taken after it.
 func TestPeerTrafficWindowsNeverShareAStart(t *testing.T) {
 	t0 := time.Unix(1_000, 0)
-	traffic := newPeerTraffic(t0.Add(300 * time.Microsecond))
-	traffic.addMessages(MsgReceived, "Transactions", 1)
+	traffic := newRecordingPeerMessages(t0.Add(300 * time.Microsecond))
+	traffic.IncrementReceived("Transactions", 1)
 
 	if _, ok := traffic.take(t0.Add(900*time.Microsecond), false); ok {
 		t.Fatal("took a window shorter than a millisecond")
@@ -128,7 +129,7 @@ func TestPeerTrafficWindowsNeverShareAStart(t *testing.T) {
 		t.Fatalf("first window = %+v, %v", first, ok)
 	}
 
-	traffic.addMessages(MsgReceived, "Transactions", 1)
+	traffic.IncrementReceived("Transactions", 1)
 	last, ok := traffic.take(t1.Add(-time.Second), true)
 	if !ok || !last.Start.Equal(first.End) || !last.End.Equal(first.End) || len(last.Counts) != 1 {
 		t.Fatalf("final window = %+v, %v", last, ok)
@@ -137,9 +138,8 @@ func TestPeerTrafficWindowsNeverShareAStart(t *testing.T) {
 		t.Fatal("took a window after the final one")
 	}
 
-	var off *peerTraffic
-	if _, ok := off.take(t1, true); ok {
-		t.Fatal("a nil traffic counter returned a window")
+	if _, ok := NewPeerMessages().take(t1, true); ok {
+		t.Fatal("a counter not recording traffic returned a window")
 	}
 }
 
@@ -160,6 +160,7 @@ func TestDisconnectInitiator(t *testing.T) {
 		{"connection closed", io.EOF, "EOF", database.SessionInitiatorNetwork},
 		{"connection reset", io.EOF, "read tcp 1.2.3.4:30303: connection reset by peer", database.SessionInitiatorNetwork},
 		{"unnamed disconnect code", io.EOF, ethp2p.DiscReason(0x20).Error(), database.SessionInitiatorPeer},
+		{"malformed disconnect", io.EOF, ethp2p.DiscReason(ethp2p.DiscInvalid).Error(), database.SessionInitiatorPeer},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,10 +211,10 @@ func TestFinishWritesLastWindowAndCompletesSessionOnDrop(t *testing.T) {
 			peerURL:     node.URLv4(),
 			version:     69,
 			connectedAt: connectedAt,
-			messages:    NewPeerMessages(newPeerTraffic(connectedAt)),
+			messages:    newRecordingPeerMessages(connectedAt),
 			statusDone:  true,
 		}
-		c.messages.window.addPacket(MsgReceived, eth.StatusMsg, 10)
+		c.messages.addPacket(MsgReceived, eth.StatusMsg, 10)
 		return c
 	}
 
@@ -249,8 +250,8 @@ func TestFinishWritesLastWindowAndCompletesSessionOnDrop(t *testing.T) {
 func TestCountMsgFeedsTraffic(t *testing.T) {
 	c := newTestConn(&recordRW{}, sharedTestConns(t, false))
 	c.countMsgReceived("NewBlockHashes", 3)
-	c.messages.window.addPacket(MsgReceived, eth.NewBlockHashesMsg, 99)
-	window, _ := c.messages.window.take(time.Now().Add(time.Millisecond), false)
+	c.messages.addPacket(MsgReceived, eth.NewBlockHashesMsg, 99)
+	window, _ := c.messages.take(time.Now().Add(time.Millisecond), false)
 	got := window.Counts[key(MsgReceived, "NewBlockHashes")]
 	if got != (database.MessageCounts{Messages: 3, Packets: 1, Bytes: 99}) {
 		t.Fatalf("counts = %+v", got)
@@ -270,6 +271,7 @@ func TestEndedSessionsAtShutdown(t *testing.T) {
 	conns.BeginShutdown()
 	conns.ended.add(database.PeerSession{NodeID: node.ID().String(), DisconnectedAt: time.Now()}, io.EOF)
 	conns.ended.add(database.PeerSession{NodeID: testNode(t).ID().String(), DisconnectedAt: time.Now()}, io.EOF)
+	conns.ended.add(database.PeerSession{NodeID: testNode(t).ID().String(), DisconnectedAt: time.Now()}, errors.New("bad header"))
 
 	got := map[string]int{}
 	for _, s := range conns.EndedSessions() {
@@ -278,6 +280,7 @@ func TestEndedSessionsAtShutdown(t *testing.T) {
 	want := map[string]int{
 		database.SessionInitiatorSensor + "/" + SessionReasonSensorStopped: 2,
 		database.SessionInitiatorSensor + "/bad block":                     1,
+		database.SessionInitiatorSensor + "/bad header":                    1,
 		database.SessionInitiatorNetwork + "/" + SessionReasonNoDropEvent:  1,
 	}
 	if len(got) != len(want) {
@@ -329,14 +332,14 @@ func TestFinishSessionEndsWithLastWindow(t *testing.T) {
 	db := &trafficDB{Database: database.NoDatabase()}
 	conns := &Conns{conns: make(map[string]*conn), ended: newEndedSessions()}
 	node := testNode(t)
-	traffic := newPeerTraffic(time.Now())
+	traffic := newRecordingPeerMessages(time.Now())
 	c := &conn{
 		node:        node,
 		db:          db,
 		conns:       conns,
 		peer:        ethp2p.NewPeer(node.ID(), "x", nil),
 		connectedAt: time.Now(),
-		messages:    NewPeerMessages(traffic),
+		messages:    traffic,
 		statusDone:  true,
 	}
 	later := time.Now().Add(time.Second)
@@ -374,7 +377,7 @@ func TestWriteErrorIsNeverTheSensors(t *testing.T) {
 // TestPeerTrafficConcurrentCountsAreKept checks that counts made while windows
 // are being taken all land in some window.
 func TestPeerTrafficConcurrentCountsAreKept(t *testing.T) {
-	traffic := newPeerTraffic(time.Unix(1_000, 0))
+	traffic := newRecordingPeerMessages(time.Unix(1_000, 0))
 	const writers, each = 8, 2_000
 	var wg sync.WaitGroup
 	for range writers {
@@ -383,7 +386,7 @@ func TestPeerTrafficConcurrentCountsAreKept(t *testing.T) {
 			defer wg.Done()
 			for range each {
 				traffic.addPacket(MsgReceived, eth.TransactionsMsg, 3)
-				traffic.addMessages(MsgReceived, "Transactions", 2)
+				traffic.IncrementReceived("Transactions", 2)
 				traffic.addPacket(MsgSent, 0x40, 1)
 			}
 		}()
@@ -424,7 +427,7 @@ func TestPeerTrafficConcurrentCountsAreKept(t *testing.T) {
 // window when it ends.
 func TestNoTrafficWhenPeerMessagesOff(t *testing.T) {
 	c := newTestConn(&recordRW{}, sharedTestConns(t, false))
-	c.messages = NewPeerMessages(nil)
+	c.messages = NewPeerMessages()
 	c.statusDone = true
 	c.countMsgReceived("NewBlockHashes", 1)
 	c.countMsgSent("GetBlockHeaders", 1)
@@ -440,7 +443,7 @@ func TestNoTrafficWhenPeerMessagesOff(t *testing.T) {
 }
 
 // TestWaitForPeers checks that shutdown waits for running connections and held
-// sessions, and reports what is left when it gives up or is interrupted.
+// sessions, and reports what is left when its context ends.
 func TestWaitForPeers(t *testing.T) {
 	conns := &Conns{ended: newEndedSessions(), changed: make(chan struct{}, 1)}
 	node := testNode(t)
@@ -451,20 +454,55 @@ func TestWaitForPeers(t *testing.T) {
 		conns.peerFinished()
 		conns.PeerDropped(node.ID(), "EOF")
 	}()
-	// One connection never finishes, so the first wait runs to its timeout.
-	if running, held := conns.WaitForPeers(context.Background(), 200*time.Millisecond); running != 1 || held != 0 {
+	// One connection never finishes, so the first wait runs until its deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if running, held := conns.WaitForPeers(ctx); running != 1 || held != 0 {
 		t.Fatalf("left = %d running, %d held, want 1, 0", running, held)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	began := time.Now()
-	if running, _ := conns.WaitForPeers(ctx, time.Minute); running != 1 || time.Since(began) > time.Second {
-		t.Fatalf("an interrupted wait returned %d running after %v", running, time.Since(began))
-	}
-
 	go conns.peerFinished()
-	if running, held := conns.WaitForPeers(context.Background(), time.Minute); running != 0 || held != 0 {
+	if running, held := conns.WaitForPeers(context.Background()); running != 0 || held != 0 {
 		t.Fatalf("left = %d running, %d held, want none", running, held)
 	}
+}
+
+// TestPeerMessagesFeedsAPIAndWindows checks that one set of counters serves
+// the API snapshot (cumulative items and handler calls) and the database
+// windows (items, packets and bytes since the previous take).
+func TestPeerMessagesFeedsAPIAndWindows(t *testing.T) {
+	t0 := time.Unix(1_000, 0)
+	pm := newRecordingPeerMessages(t0)
+	pm.IncrementReceived("PooledTransactions", 4)
+	pm.IncrementReceived("Transactions", 3)
+	pm.IncrementSent("GetBlockHeaders", 1)
+	pm.addPacket(MsgReceived, eth.PooledTransactionsMsg, 100)
+
+	first, _ := pm.take(t0.Add(time.Minute), false)
+	pm.IncrementReceived("Transactions", 2)
+	second, _ := pm.take(t0.Add(2*time.Minute), false)
+
+	if got := first.Counts[key(MsgReceived, "PooledTransactions")]; got != (database.MessageCounts{Messages: 4, Packets: 1, Bytes: 100}) {
+		t.Fatalf("first window PooledTransactions = %+v", got)
+	}
+	if got := second.Counts[key(MsgReceived, "Transactions")]; got != (database.MessageCounts{Messages: 2}) || len(second.Counts) != 1 {
+		t.Fatalf("second window = %+v", second.Counts)
+	}
+
+	api := pm.Load()
+	if api.Received.Transactions != 9 || api.PacketsReceived.Transactions != 3 || api.Sent.BlockHeaderRequests != 1 {
+		t.Fatalf("api = %+v", api)
+	}
+	if api := NewPeerMessages(); api.Load() != (PeerMessageCounts{}) {
+		t.Fatal("a new counter is not empty")
+	}
+}
+
+// TestEnqueueAfterCloseDoesNotPanic checks that a transaction submitted while
+// the sensor shuts down is dropped instead of crashing it.
+func TestEnqueueAfterCloseDoesNotPanic(t *testing.T) {
+	conns := &Conns{txBroadcastCh: make(chan types.Transactions, 1)}
+	conns.Close()
+	conns.Close()
+	conns.EnqueueTxBroadcast(types.Transactions{})
 }

@@ -900,10 +900,10 @@ func TestClickHouseWritesBodyWithStateSyncTx(t *testing.T) {
 	}
 }
 
-// TestClickHousePeerMessagesAndSessions writes a traffic window, including a
-// retried copy of it, and a session, and reads them back: the retried window
-// collapses to one row per message, and every column lands where the schema
-// expects it.
+// TestClickHousePeerMessagesAndSessions writes a traffic window and a session
+// and reads them back without FINAL: every column lands where the schema
+// expects it, and a retried insert of the same batch, as newInsertBatcher makes
+// after a failed send, adds no rows.
 func TestClickHousePeerMessagesAndSessions(t *testing.T) {
 	dsn := clickHouseDSN(t)
 	ctx := context.Background()
@@ -920,7 +920,6 @@ func TestClickHousePeerMessagesAndSessions(t *testing.T) {
 		{Direction: "received", Name: "GetBlockHeaders"}: {Messages: 4, Packets: 4, Bytes: 160},
 		{Direction: "sent", Name: "BlockHeaders"}:        {Messages: 4, Packets: 4, Bytes: 2400},
 	}}
-	db.WritePeerMessages(ctx, peer, window)
 	db.WritePeerMessages(ctx, peer, window)
 	db.WritePeerSession(ctx, PeerSession{
 		NodeID:         peer.ID().String(),
@@ -952,7 +951,7 @@ func TestClickHousePeerMessagesAndSessions(t *testing.T) {
 	nodeID := peer.ID().String()
 	rows, err := conn.Query(ctx, `
 		SELECT toString(direction), msg, messages, packets, bytes, toFloat64(window_end - window_start)
-		FROM peer_messages FINAL
+		FROM peer_messages
 		WHERE sensor_id = 'test-sensor-peer-messages' AND node_id = ?
 		ORDER BY direction, msg`, nodeID)
 	if err != nil {
@@ -981,12 +980,34 @@ func TestClickHousePeerMessagesAndSessions(t *testing.T) {
 	var version uint8
 	if err := conn.QueryRow(ctx, `
 		SELECT toString(initiator), reason, inbound, eth_version
-		FROM peer_sessions FINAL
+		FROM peer_sessions
 		WHERE sensor_id = 'test-sensor-peer-messages' AND node_id = ?`, nodeID,
 	).Scan(&initiator, &reason, &inbound, &version); err != nil {
 		t.Fatalf("query peer_sessions: %v", err)
 	}
 	if initiator != "peer" || reason != "too many peers" || !inbound || version != 69 {
 		t.Fatalf("session = %s %q inbound=%v eth/%d", initiator, reason, inbound, version)
+	}
+
+	// A retry resends the identical batch, which the tables' deduplication
+	// window drops.
+	retried := []PeerSession{{NodeID: nodeID, ConnectedAt: start.Add(time.Hour), DisconnectedAt: start.Add(2 * time.Hour),
+		Initiator: SessionInitiatorNetwork, Reason: "EOF"}}
+	appendSession := func(b driver.Batch, r PeerSession) error {
+		return b.Append("test-sensor-peer-messages", r.NodeID, r.Name, r.URL, r.Inbound, uint8(r.EthVersion),
+			r.ConnectedAt, r.DisconnectedAt, r.Initiator, r.Reason)
+	}
+	for range 2 {
+		if err := flushBatch(conn, "INSERT INTO peer_sessions", retried, appendSession); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	var sessions uint64
+	if err := conn.QueryRow(ctx, `SELECT count() FROM peer_sessions
+		WHERE sensor_id = 'test-sensor-peer-messages' AND node_id = ?`, nodeID).Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 2 {
+		t.Fatalf("sessions = %d, want 2: the retried batch was not dropped", sessions)
 	}
 }

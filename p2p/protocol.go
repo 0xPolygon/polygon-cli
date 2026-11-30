@@ -82,8 +82,8 @@ type conn struct {
 	knownTxs    *ds.BloomSet
 	knownBlocks *ds.BoundedSet[common.Hash]
 
-	// messages tracks per-peer message counts for API visibility, and the
-	// traffic window written to the database.
+	// messages counts this peer's messages for the API and, when traffic is
+	// written, for the database's traffic windows.
 	messages *PeerMessages
 
 	// statusDone is set once the status exchange succeeds. Only the protocol
@@ -147,12 +147,12 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 
 			peerURL := p.Node().URLv4()
 			connectedAt := time.Now()
-			// Count traffic only when it will be written.
-			var traffic *peerTraffic
+			// Count wire traffic and keep windows only when they will be written.
+			messages := NewPeerMessages()
 			if opts.Database.ShouldWritePeerMessages() {
-				traffic = newPeerTraffic(connectedAt)
+				messages = newRecordingPeerMessages(connectedAt)
 			}
-			rw = &connRW{MsgReadWriter: rw, traffic: traffic}
+			rw = &connRW{MsgReadWriter: rw, messages: messages}
 			c := &conn{
 				sensorID:                   opts.SensorID,
 				node:                       p.Node(),
@@ -172,7 +172,7 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 				shouldBroadcastBlockHashes: opts.ShouldBroadcastBlockHashes,
 				knownTxs:                   ds.NewBloomSet(opts.Conns.knownTxsBloom),
 				knownBlocks:                ds.NewBoundedSet[common.Hash](opts.Conns.knownBlocksMax),
-				messages:                   NewPeerMessages(traffic),
+				messages:                   messages,
 				txAnnounce:                 make(chan []common.Hash),
 				blockAnnounce:              make(chan NewBlockHashesPacket, maxQueuedBlockAnns),
 				closeCh:                    make(chan struct{}),

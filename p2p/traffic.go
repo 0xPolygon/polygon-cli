@@ -75,78 +75,130 @@ func directionIndex(d Direction) int {
 	return 0
 }
 
+// messageCounters are one message's cumulative counts in one direction: items
+// and handler calls as the handlers count them, and wire packets and payload
+// bytes as connRW counts them.
 type messageCounters struct {
-	messages, packets, bytes atomic.Uint64
+	messages, calls, packets, bytes atomic.Uint64
 }
 
-// peerTraffic accumulates per-message counts for one connection between
-// flushes. Each take returns the counts since the previous take and starts a
-// new window, so consecutive windows never overlap and a final take on
-// disconnect covers exactly the remainder.
-//
-// Counting is lock-free: every packet and handler adds to atomic counters
-// indexed by direction and message code. take swaps each counter to zero, so
-// a message counted while a take is running lands in that window or the next,
-// and is never lost; its packet and its bytes may be split across the two.
-//
-// Window bounds are kept at millisecond precision, the precision they are
-// stored at. A window's start is part of the row key, so two windows of a
-// connection must never start in the same millisecond.
-type peerTraffic struct {
-	counts [len(directions)][countedCodes]messageCounters
-
-	mu    sync.Mutex
-	start time.Time
-	done  bool
-	// other holds counts for names and codes without a counter above.
-	other map[database.PeerMessageKey]database.MessageCounts
-}
-
-func newPeerTraffic(start time.Time) *peerTraffic {
-	return &peerTraffic{
-		start: start.Truncate(time.Millisecond),
-		other: make(map[database.PeerMessageKey]database.MessageCounts),
+func (c *messageCounters) load() database.MessageCounts {
+	return database.MessageCounts{
+		Messages: c.messages.Load(),
+		Packets:  c.packets.Load(),
+		Bytes:    c.bytes.Load(),
 	}
 }
 
-func (t *peerTraffic) addOther(key database.PeerMessageKey, add database.MessageCounts) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	counts := t.other[key]
+// PeerMessages counts one peer connection's messages. A single set of
+// cumulative, lock-free counters per direction and message code serves both
+// views: Load snapshots them for the API, and take diffs them against the
+// previous take for the database's traffic windows.
+type PeerMessages struct {
+	counts [len(directions)][countedCodes]messageCounters
+
+	mu sync.Mutex
+	// other holds cumulative counts for names and codes without a counter
+	// above. Only recorded with a window: the API has no field for them.
+	other map[database.PeerMessageKey]database.MessageCounts
+	// window is nil unless traffic is being written to the database.
+	window *trafficWindow
+}
+
+// trafficWindow is the state of the database's traffic windows for one
+// connection, guarded by PeerMessages.mu. Each take returns the counts since
+// the previous take and starts a new window, so consecutive windows never
+// overlap and a final take on disconnect covers exactly the remainder.
+//
+// Window bounds are kept at millisecond precision, the precision they are
+// stored at, and a connection's windows never start in the same millisecond.
+type trafficWindow struct {
+	start     time.Time
+	done      bool
+	prev      [len(directions)][countedCodes]database.MessageCounts
+	prevOther map[database.PeerMessageKey]database.MessageCounts
+}
+
+// NewPeerMessages creates a PeerMessages that counts for the API only.
+func NewPeerMessages() *PeerMessages {
+	return &PeerMessages{}
+}
+
+// newRecordingPeerMessages creates a PeerMessages that also counts wire
+// packets and bytes and keeps traffic windows for the database, the first
+// starting at start.
+func newRecordingPeerMessages(start time.Time) *PeerMessages {
+	return &PeerMessages{
+		other: make(map[database.PeerMessageKey]database.MessageCounts),
+		window: &trafficWindow{
+			start:     start.Truncate(time.Millisecond),
+			prevOther: make(map[database.PeerMessageKey]database.MessageCounts),
+		},
+	}
+}
+
+func (pm *PeerMessages) addOther(key database.PeerMessageKey, add database.MessageCounts) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	counts := pm.other[key]
 	counts.Messages += add.Messages
 	counts.Packets += add.Packets
 	counts.Bytes += add.Bytes
-	t.other[key] = counts
+	pm.other[key] = counts
 }
 
-// addMessages records items carried by a message, e.g. the hashes in an
-// announcement, as counted by the message handlers. A nil peerTraffic, used when
-// peer messages aren't being written, counts nothing.
-func (t *peerTraffic) addMessages(direction Direction, name string, n uint64) {
-	if t == nil {
-		return
-	}
+func (pm *PeerMessages) increment(direction Direction, name string, count int64) {
 	if code, ok := ethMessageCodes[name]; ok && code < countedCodes {
-		t.counts[directionIndex(direction)][code].messages.Add(n)
+		c := &pm.counts[directionIndex(direction)][code]
+		c.messages.Add(uint64(count))
+		c.calls.Add(1)
 		return
 	}
-	t.addOther(database.PeerMessageKey{Direction: string(direction), Name: name}, database.MessageCounts{Messages: n})
+	if pm.window != nil {
+		pm.addOther(database.PeerMessageKey{Direction: string(direction), Name: name},
+			database.MessageCounts{Messages: uint64(count)})
+	}
 }
 
-// addPacket records one wire message and its payload size. A nil peerTraffic
-// counts nothing.
-func (t *peerTraffic) addPacket(direction Direction, code uint64, size uint32) {
-	if t == nil {
+// IncrementReceived records a received message carrying count items.
+func (pm *PeerMessages) IncrementReceived(name string, count int64) {
+	pm.increment(MsgReceived, name, count)
+}
+
+// IncrementSent records a sent message carrying count items.
+func (pm *PeerMessages) IncrementSent(name string, count int64) {
+	pm.increment(MsgSent, name, count)
+}
+
+// addPacket records one wire message and its payload size. Only counted when
+// traffic is being written; nil-safe.
+func (pm *PeerMessages) addPacket(direction Direction, code uint64, size uint32) {
+	if pm == nil || pm.window == nil {
 		return
 	}
 	if code < countedCodes {
-		c := &t.counts[directionIndex(direction)][code]
+		c := &pm.counts[directionIndex(direction)][code]
 		c.packets.Add(1)
 		c.bytes.Add(uint64(size))
 		return
 	}
-	t.addOther(database.PeerMessageKey{Direction: string(direction), Name: ethMessageName(code)},
+	pm.addOther(database.PeerMessageKey{Direction: string(direction), Name: ethMessageName(code)},
 		database.MessageCounts{Packets: 1, Bytes: uint64(size)})
+}
+
+// Load returns a snapshot of the counts for the API.
+func (pm *PeerMessages) Load() PeerMessageCounts {
+	var out PeerMessageCounts
+	items := [len(directions)]*MessageCount{&out.Received, &out.Sent}
+	calls := [len(directions)]*MessageCount{&out.PacketsReceived, &out.PacketsSent}
+	for i := range directions {
+		for code, name := range ethMessageNames {
+			c := &pm.counts[i][code]
+			items[i].IncrementByName(name, int64(c.messages.Load()))
+			calls[i].IncrementByName(name, int64(c.calls.Load()))
+		}
+	}
+	return out
 }
 
 // take returns the counts since the previous take, ending the window at end.
@@ -154,50 +206,61 @@ func (t *peerTraffic) addPacket(direction Direction, code uint64, size uint32) {
 // not end at least a millisecond after it started, which happens when a flush
 // races a connection that has just started. The final take, made once the
 // connection has ended, always returns the remainder; later takes return false.
-// A nil peerTraffic, used when peer messages aren't being written, has nothing
-// to take.
-func (t *peerTraffic) take(end time.Time, final bool) (database.PeerMessageWindow, bool) {
-	if t == nil {
+// Nothing is taken when traffic isn't being written.
+//
+// Counting doesn't stop for a take, which reads each counter once: a message
+// counted while a take is running lands in that window or the next, and is
+// never lost; its packet and its bytes may be split across the two.
+func (pm *PeerMessages) take(end time.Time, final bool) (database.PeerMessageWindow, bool) {
+	if pm == nil || pm.window == nil {
 		return database.PeerMessageWindow{}, false
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.done {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	w := pm.window
+	if w.done {
 		return database.PeerMessageWindow{}, false
 	}
 	end = end.Truncate(time.Millisecond)
-	if !end.After(t.start) {
+	if !end.After(w.start) {
 		if !final {
 			return database.PeerMessageWindow{}, false
 		}
-		end = t.start
+		end = w.start
 	}
 
-	counts := t.other
-	t.other = make(map[database.PeerMessageKey]database.MessageCounts)
+	counts := make(map[database.PeerMessageKey]database.MessageCounts)
+	add := func(key database.PeerMessageKey, cur database.MessageCounts, prev *database.MessageCounts) {
+		delta := database.MessageCounts{
+			Messages: cur.Messages - prev.Messages,
+			Packets:  cur.Packets - prev.Packets,
+			Bytes:    cur.Bytes - prev.Bytes,
+		}
+		*prev = cur
+		if delta == (database.MessageCounts{}) {
+			return
+		}
+		sum := counts[key]
+		sum.Messages += delta.Messages
+		sum.Packets += delta.Packets
+		sum.Bytes += delta.Bytes
+		counts[key] = sum
+	}
 	for i, direction := range directions {
-		for code := range t.counts[i] {
-			c := &t.counts[i][code]
-			mc := database.MessageCounts{
-				Messages: c.messages.Swap(0),
-				Packets:  c.packets.Swap(0),
-				Bytes:    c.bytes.Swap(0),
-			}
-			if mc == (database.MessageCounts{}) {
-				continue
-			}
+		for code := range pm.counts[i] {
 			key := database.PeerMessageKey{Direction: string(direction), Name: ethMessageName(uint64(code))}
-			prev := counts[key]
-			mc.Messages += prev.Messages
-			mc.Packets += prev.Packets
-			mc.Bytes += prev.Bytes
-			counts[key] = mc
+			add(key, pm.counts[i][code].load(), &w.prev[i][code])
 		}
 	}
+	for key, cur := range pm.other {
+		prev := w.prevOther[key]
+		add(key, cur, &prev)
+		w.prevOther[key] = prev
+	}
 
-	window := database.PeerMessageWindow{Start: t.start, End: end, Counts: counts}
-	t.start = end
-	t.done = final
+	window := database.PeerMessageWindow{Start: w.start, End: end, Counts: counts}
+	w.start = end
+	w.done = final
 	return window, true
 }
 
@@ -211,26 +274,26 @@ func (e *writeError) Error() string { return e.err.Error() }
 func (e *writeError) Unwrap() error { return e.err }
 
 // connRW wraps a peer's message stream. It marks write errors (see writeError)
-// and, when traffic is non-nil, counts every wire message read from or written
-// to the peer, including the status handshake and message codes the sensor
-// doesn't handle. Sent messages are counted when the write is attempted, like
-// the handlers' item counts, so a row's messages and packets agree even if the
-// connection fails mid-write.
+// and counts every wire message read from or written to the peer, including
+// the status handshake and message codes the sensor doesn't handle, when
+// traffic is being written. Sent messages are counted when the write is
+// attempted, like the handlers' item counts, so a row's messages and packets
+// agree even if the connection fails mid-write.
 type connRW struct {
 	ethp2p.MsgReadWriter
-	traffic *peerTraffic
+	messages *PeerMessages
 }
 
 func (rw *connRW) ReadMsg() (ethp2p.Msg, error) {
 	msg, err := rw.MsgReadWriter.ReadMsg()
 	if err == nil {
-		rw.traffic.addPacket(MsgReceived, msg.Code, msg.Size)
+		rw.messages.addPacket(MsgReceived, msg.Code, msg.Size)
 	}
 	return msg, err
 }
 
 func (rw *connRW) WriteMsg(msg ethp2p.Msg) error {
-	rw.traffic.addPacket(MsgSent, msg.Code, msg.Size)
+	rw.messages.addPacket(MsgSent, msg.Code, msg.Size)
 	if err := rw.MsgReadWriter.WriteMsg(msg); err != nil {
 		return &writeError{err}
 	}
@@ -242,13 +305,14 @@ func (rw *connRW) WriteMsg(msg ethp2p.Msg) error {
 // grows if those events stop being read.
 const maxEndedSessions = 10_000
 
-// discReasons holds the devp2p disconnect reason strings. Once a peer's
-// protocols are running, the p2p server reports one of these as the drop reason
-// when the peer sent it, or when the server itself disconnects the peer, which
-// only happens while the sensor is stopping (see Conns.BeginShutdown). A code
-// with no name is reported as unknownDiscReason followed by the code.
+// discReasons holds the devp2p disconnect reason strings: the named codes, and
+// DiscInvalid, which is what a malformed disconnect message decodes to. Once a
+// peer's protocols are running, the p2p server reports one of these as the drop
+// reason when the peer sent it, or when the server itself disconnects the peer,
+// which only happens while the sensor is stopping (see Conns.BeginShutdown). A
+// code with no name is reported as unknownDiscReason followed by the code.
 var discReasons = func() map[string]struct{} {
-	reasons := make(map[string]struct{})
+	reasons := map[string]struct{}{ethp2p.DiscReason(ethp2p.DiscInvalid).Error(): {}}
 	for r := ethp2p.DiscReason(0); r <= ethp2p.DiscSubprotocolError; r++ {
 		reasons[r.Error()] = struct{}{}
 	}
@@ -256,6 +320,13 @@ var discReasons = func() map[string]struct{} {
 }()
 
 const unknownDiscReason = "unknown disconnect reason "
+
+// isSensorError reports whether a protocol error is the sensor rejecting the
+// peer: not the connection closing (EOF) and not a failed write.
+func isSensorError(protocolErr error) bool {
+	var werr *writeError
+	return protocolErr != nil && !errors.Is(protocolErr, io.EOF) && !errors.As(protocolErr, &werr)
+}
 
 // disconnectInitiator works out who ended a session from the error the eth
 // protocol returned and the reason the p2p server reported for the drop. The
@@ -270,9 +341,7 @@ const unknownDiscReason = "unknown disconnect reason "
 // out returns "read timeout"): if the peer sent that same reason at the same
 // moment, the session is credited to the sensor.
 func disconnectInitiator(protocolErr error, reason string) string {
-	var werr *writeError
-	if protocolErr != nil && !errors.Is(protocolErr, io.EOF) && !errors.As(protocolErr, &werr) &&
-		reason == protocolErr.Error() {
+	if isSensorError(protocolErr) && reason == protocolErr.Error() {
 		return database.SessionInitiatorSensor
 	}
 	if _, ok := discReasons[reason]; ok || strings.HasPrefix(reason, unknownDiscReason) {
@@ -354,7 +423,7 @@ func (c *conn) finish(ctx context.Context, protocolErr error) {
 		return
 	}
 	end := time.Now()
-	if window, ok := c.messages.window.take(end, true); ok {
+	if window, ok := c.messages.take(end, true); ok {
 		c.db.WritePeerMessages(ctx, c.node, window)
 		// The last window can end after end, when a flush took a window
 		// between reading the time and taking it; the session ends no earlier.
@@ -378,7 +447,7 @@ func (c *conn) finish(ctx context.Context, protocolErr error) {
 // traffic is in their first window after they join it, or in their final one.
 func (c *Conns) FlushPeerMessages(ctx context.Context, now time.Time) {
 	for _, cn := range c.snapshotPeers() {
-		if window, ok := cn.messages.window.take(now, false); ok {
+		if window, ok := cn.messages.take(now, false); ok {
 			cn.db.WritePeerMessages(ctx, cn.node, window)
 		}
 	}
@@ -393,11 +462,23 @@ const SessionReasonSensorStopped = "sensor stopped"
 // nothing either.
 const SessionReasonNoDropEvent = "no drop event"
 
+// stoppingSince returns when shutdown began, or false before it has.
+func (c *Conns) stoppingSince() (time.Time, bool) {
+	if t := c.stoppingAt.Load(); t != nil {
+		return *t, true
+	}
+	return time.Time{}, false
+}
+
 // PeerDropped completes the oldest ended session for a peer with the reason
 // the p2p server gave when it dropped the peer (PeerEvent.Error), and returns
 // it for writing. It returns false for peers that never ran the eth protocol,
-// or when sessions aren't being recorded. Once shutdown has begun, a "client
-// quitting" drop is the sensor's own disconnect.
+// or when sessions aren't being recorded.
+//
+// Once shutdown has begun, a "client quitting" drop is taken to be the
+// sensor's own disconnect. The drop event carries only the reason's text, so a
+// peer that itself sends "client quitting" in that moment is recorded as the
+// sensor stopping too.
 func (c *Conns) PeerDropped(id enode.ID, reason string) (database.PeerSession, bool) {
 	ended, ok := c.ended.take(id.String())
 	if !ok {
@@ -405,7 +486,7 @@ func (c *Conns) PeerDropped(id enode.ID, reason string) (database.PeerSession, b
 	}
 	defer c.notifyShutdown()
 	session := ended.session
-	if c.stopping.Load() && reason == ethp2p.DiscQuitting.Error() {
+	if _, stopping := c.stoppingSince(); stopping && reason == ethp2p.DiscQuitting.Error() {
 		session.Initiator = database.SessionInitiatorSensor
 		session.Reason = SessionReasonSensorStopped
 		return session, true
@@ -420,8 +501,8 @@ func (c *Conns) PeerDropped(id enode.ID, reason string) (database.PeerSession, b
 // it before disconnecting peers, and keep handling drop events until
 // WaitForPeers returns.
 func (c *Conns) BeginShutdown() {
-	c.stoppingAt.Store(time.Now())
-	c.stopping.Store(true)
+	now := time.Now()
+	c.stoppingAt.Store(&now)
 }
 
 // DisconnectAll disconnects every peer that completed the status exchange,
@@ -448,11 +529,9 @@ func (c *Conns) notifyShutdown() {
 }
 
 // WaitForPeers waits until every eth protocol connection has finished and every
-// held session has had its drop event, or until timeout or ctx ends. It returns
-// how many connections are still running and how many sessions are still held.
-func (c *Conns) WaitForPeers(ctx context.Context, timeout time.Duration) (running int64, held int) {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+// held session has had its drop event, or until ctx ends. It returns how many
+// connections are still running and how many sessions are still held.
+func (c *Conns) WaitForPeers(ctx context.Context) (running int64, held int) {
 	for {
 		running, held = c.running.Load(), c.ended.len()
 		if running == 0 && held == 0 {
@@ -460,8 +539,6 @@ func (c *Conns) WaitForPeers(ctx context.Context, timeout time.Duration) (runnin
 		}
 		select {
 		case <-c.changed:
-		case <-timer.C:
-			return running, held
 		case <-ctx.Done():
 			return running, held
 		}
@@ -469,18 +546,22 @@ func (c *Conns) WaitForPeers(ctx context.Context, timeout time.Duration) (runnin
 }
 
 // EndedSessions returns the sessions still waiting for a drop event. Call it
-// once shutdown has finished waiting (see WaitForPeers). A session that ended
-// after shutdown began is recorded as ended by the sensor stopping. One that
-// ended earlier missed its drop event, which shouldn't happen; it is recorded
-// from the protocol's own error.
+// once shutdown has finished waiting (see WaitForPeers). A session the sensor
+// ended by rejecting the peer keeps that error. Otherwise, one that ended
+// after shutdown began is recorded as the sensor stopping; one that ended
+// earlier missed its drop event, which shouldn't happen, and is recorded from
+// its own error or as SessionReasonNoDropEvent.
 func (c *Conns) EndedSessions() []database.PeerSession {
-	stoppingAt, _ := c.stoppingAt.Load().(time.Time)
+	stoppingAt, stopping := c.stoppingSince()
 	ended := c.ended.drain()
 	sessions := make([]database.PeerSession, 0, len(ended))
 	for _, e := range ended {
 		session := e.session
 		switch {
-		case c.stopping.Load() && !session.DisconnectedAt.Before(stoppingAt.Truncate(time.Millisecond)):
+		case isSensorError(e.protocolErr):
+			session.Reason = e.protocolErr.Error()
+			session.Initiator = database.SessionInitiatorSensor
+		case stopping && !session.DisconnectedAt.Before(stoppingAt.Truncate(time.Millisecond)):
 			session.Initiator = database.SessionInitiatorSensor
 			session.Reason = SessionReasonSensorStopped
 		case e.protocolErr != nil:

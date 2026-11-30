@@ -85,7 +85,7 @@ func newTestConn(rw ethp2p.MsgReadWriter, conns *Conns) *conn {
 		requests:    ds.NewLRU[uint64, database.BlockAnnouncement](ds.LRUOptions{MaxSize: 1024}),
 		parents:     ds.NewLRU[common.Hash, struct{}](ds.LRUOptions{MaxSize: 1024}),
 		conns:       conns,
-		messages:    NewPeerMessages(newPeerTraffic(time.Now())),
+		messages:    newRecordingPeerMessages(time.Now()),
 		latestBlock: &ds.Locked[latestBlock]{},
 		version:     68,
 	}

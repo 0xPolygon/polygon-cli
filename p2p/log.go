@@ -148,47 +148,11 @@ func (mc *MessageCount) IncrementByName(name string, count int64) {
 	}
 }
 
-// PeerMessages tracks message counts for a single peer connection.
-// This is used to provide per-peer visibility via the API without
-// creating high-cardinality Prometheus metrics.
-type PeerMessages struct {
+// PeerMessageCounts is a snapshot of one peer's message counts for the API:
+// items and handler calls per message, by direction.
+type PeerMessageCounts struct {
 	Received        MessageCount
 	Sent            MessageCount
 	PacketsReceived MessageCount
 	PacketsSent     MessageCount
-
-	// window holds the same item counts by message name, together with the
-	// wire packets and bytes counted by connRW, since the last database
-	// flush. Nil when peer messages aren't being written.
-	window *peerTraffic
-}
-
-// NewPeerMessages creates a new PeerMessages instance. window, if non-nil,
-// also receives every count for the database (see peerTraffic).
-func NewPeerMessages(window *peerTraffic) *PeerMessages {
-	return &PeerMessages{window: window}
-}
-
-// IncrementReceived increments the received message count.
-func (pm *PeerMessages) IncrementReceived(name string, count int64) {
-	pm.Received.IncrementByName(name, count)
-	pm.PacketsReceived.IncrementByName(name, 1)
-	pm.window.addMessages(MsgReceived, name, uint64(count))
-}
-
-// IncrementSent increments the sent message count.
-func (pm *PeerMessages) IncrementSent(name string, count int64) {
-	pm.Sent.IncrementByName(name, count)
-	pm.PacketsSent.IncrementByName(name, 1)
-	pm.window.addMessages(MsgSent, name, uint64(count))
-}
-
-// Load returns a snapshot of all message counts.
-func (pm *PeerMessages) Load() PeerMessages {
-	return PeerMessages{
-		Received:        pm.Received.Load(),
-		Sent:            pm.Sent.Load(),
-		PacketsReceived: pm.PacketsReceived.Load(),
-		PacketsSent:     pm.PacketsSent.Load(),
-	}
 }

@@ -123,7 +123,7 @@ erDiagram
         String node_id PK
         DateTime64 window_start PK
         DateTime64 window_end
-        Enum8 direction PK "received sent"
+        LowCardinality direction PK "received sent"
         LowCardinality msg PK "eth message name"
         UInt64 messages "items, e.g. hashes"
         UInt64 packets "wire messages"
@@ -139,7 +139,7 @@ erDiagram
         UInt8 eth_version
         DateTime64 connected_at PK
         DateTime64 disconnected_at
-        Enum8 initiator "sensor peer network"
+        LowCardinality initiator "sensor peer network"
         String reason
     }
 
@@ -167,8 +167,8 @@ at all) depending on the mermaid version.
 | `block_events`           | `MergeTree`                            | `(block_number, block_hash, sensor_id, seen_at)`     | 14d       |
 | `tx_events`              | `MergeTree`                            | `(tx_hash, seen_at)`                                 | 14d       |
 | `peers`                  | `MergeTree`                            | `(sensor_id, node_id, seen_at)`                      | 14d       |
-| `peer_messages`          | `ReplacingMergeTree`                   | `(sensor_id, node_id, window_start, direction, msg)` | 14d       |
-| `peer_sessions`          | `ReplacingMergeTree`                   | `(sensor_id, node_id, connected_at)`                 | 14d       |
+| `peer_messages`          | `MergeTree`                            | `(sensor_id, node_id, window_start, direction, msg)` | 14d       |
+| `peer_sessions`          | `MergeTree`                            | `(sensor_id, node_id, connected_at)`                 | 14d       |
 | `block_total_difficulty` | `ReplacingMergeTree(total_difficulty)` | `(hash)`                                             | forever   |
 | `block_events_first`     | `AggregatingMergeTree`                 | `(block_number, block_hash, sensor_id, source)`      | 14d       |
 | `tx_events_first`        | `AggregatingMergeTree`                 | `(tx_hash)`                                          | 14d       |
@@ -562,9 +562,12 @@ bytes land in adjacent windows; nothing is lost or counted twice.
 Every `--peer-messages-interval` (1m) the sensor writes each connected peer's
 counts since its previous write, one row per message name and direction, and
 writes the remainder when the peer disconnects. A connection's windows are
-contiguous, never overlap and start on distinct milliseconds, so a retried
-insert repeats an identical row that `ReplacingMergeTree` collapses. A window
-with no traffic writes nothing.
+contiguous, never overlap and start on distinct milliseconds, so no two rows
+describe the same traffic. Both tables are append-only `MergeTree` with
+`non_replicated_deduplication_window`: a retried insert resends the identical
+batch, which ClickHouse drops, so the tables can be summed without `FINAL`. A
+window with no traffic writes nothing. The per-peer API counts come from the
+same counters.
 
 Only peers that complete the status exchange are recorded in either table.
 Connections that fail it, mostly peers of other networks found by discovery,
@@ -577,7 +580,8 @@ connect and disconnect times and how it ended:
 - `sensor`: the sensor's handler rejected a message and returned an error.
   `reason` is that error. A failed write to the peer is not the sensor's doing.
 - `peer`: the peer sent a devp2p disconnect. `reason` is its disconnect reason,
-  or `unknown disconnect reason N` for a code devp2p doesn't name.
+  `unknown disconnect reason N` for a code devp2p doesn't name, or
+  `invalid disconnect reason` for a malformed one.
 - `network`: the connection closed, timed out or failed a write without a
   disconnect message, so either side may have caused it.
 
@@ -588,12 +592,20 @@ peer had already gone reports the peer's reason instead.
 
 On shutdown the sensor disconnects its peers with `client quitting` and stops
 the p2p server, and keeps recording drops until every connection has finished
-and every session has its drop event (up to 5s; a second interrupt cuts it
-short). Sessions the sensor ended this way are written as ended by the sensor
+and every session has its drop event. The whole shutdown, including stopping
+the server, shares one 5s budget before the database closes, so buffered rows
+are flushed within a container stop's grace period; a second interrupt cuts it
+short. Sessions the sensor ended this way are written as ended by the sensor
 with reason `sensor stopped`; a peer that leaves on its own during shutdown
-keeps its reason. Anything still unresolved is then written before the database
-closes: as `sensor stopped` if it ended during shutdown, otherwise from the
-protocol's own error, or `no drop event`.
+keeps its reason. The drop event carries only the reason's text, so a peer that
+itself sends `client quitting` during shutdown is recorded as `sensor stopped`
+too. Anything still unresolved is then written before the database closes: a
+message the sensor rejected keeps its error; otherwise as `sensor stopped` if it
+ended during shutdown, from the protocol's own error, or `no drop event`.
+
+Sessions open when the sensor crashes or is killed are never written; their
+traffic up to the last flush is in `peer_messages`.
+
 Sent counts are taken when the write is attempted. Both tables are off by default
 (`--write-peer-messages`, `--write-peer-sessions`).
 
