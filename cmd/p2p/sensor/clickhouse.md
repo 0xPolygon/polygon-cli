@@ -118,6 +118,31 @@ erDiagram
         DateTime64 seen_at PK
     }
 
+    peer_messages {
+        LowCardinality sensor_id PK
+        String node_id PK
+        DateTime64 window_start PK
+        DateTime64 window_end
+        Enum8 direction PK "received sent"
+        LowCardinality msg PK "eth message name"
+        UInt64 messages "items, e.g. hashes"
+        UInt64 packets "wire messages"
+        UInt64 bytes "payload bytes"
+    }
+
+    peer_sessions {
+        LowCardinality sensor_id PK
+        String node_id PK
+        String name "client version"
+        String url "enode URL"
+        Bool inbound
+        UInt8 eth_version
+        DateTime64 connected_at PK
+        DateTime64 disconnected_at
+        Enum8 initiator "sensor peer network"
+        String reason
+    }
+
     blocks         ||--o| block_bodies : "hash (when a body is seen)"
     blocks         ||--o{ block_txs : "block_hash"
     block_txs      }o--|| transactions : "tx_hash"
@@ -125,6 +150,7 @@ erDiagram
     transactions   ||--o{ tx_events : "hash"
     peers ||--o{ block_events : "node_id"
     peers ||--o{ tx_events : "node_id"
+    peer_sessions ||--o{ peer_messages : "node_id + time"
 ```
 
 `blocks.parent_hash` points at another `blocks.hash`, forming the chain that reorg
@@ -132,22 +158,24 @@ and fork analysis walks. It is annotated on the column rather than drawn as a
 relationship, because a self-reference renders as an easily-missed loop (or nothing
 at all) depending on the mermaid version.
 
-| Table                    | Engine                                 | Sort key                                         | Retention |
-| ------------------------ | -------------------------------------- | ------------------------------------------------ | --------- |
-| `blocks`                 | `ReplacingMergeTree` (no version)      | `(number, hash)`                                 | forever   |
-| `block_bodies`           | `ReplacingMergeTree`                   | `(hash)`                                         | forever   |
-| `block_txs`              | `ReplacingMergeTree(seen_date)`        | `(block_hash, tx_index)`                         | forever   |
-| `transactions`           | `ReplacingMergeTree(seen_date)`        | `(hash)`                                         | 14d       |
-| `block_events`           | `MergeTree`                            | `(block_number, block_hash, sensor_id, seen_at)` | 14d       |
-| `tx_events`              | `MergeTree`                            | `(tx_hash, seen_at)`                             | 14d       |
-| `peers`                  | `MergeTree`                            | `(sensor_id, node_id, seen_at)`                  | 14d       |
-| `block_total_difficulty` | `ReplacingMergeTree(total_difficulty)` | `(hash)`                                         | forever   |
-| `block_events_first`     | `AggregatingMergeTree`                 | `(block_number, block_hash, sensor_id, source)`  | 14d       |
-| `tx_events_first`        | `AggregatingMergeTree`                 | `(tx_hash)`                                      | 14d       |
-| `block_forks`            | `AggregatingMergeTree`                 | `(number)`                                       | forever   |
-| `peers_current`          | `ReplacingMergeTree(last_seen)`        | `(sensor_id, node_id)`                           | 14d       |
-| `reorg_detections`       | `MergeTree`                            | `(start_block, depth, detected_at)`              | forever   |
-| `block_latency_metrics`  | `MergeTree`                            | `(scope, hours_analyzed, timestamp)`             | forever   |
+| Table                    | Engine                                 | Sort key                                             | Retention |
+| ------------------------ | -------------------------------------- | ---------------------------------------------------- | --------- |
+| `blocks`                 | `ReplacingMergeTree` (no version)      | `(number, hash)`                                     | forever   |
+| `block_bodies`           | `ReplacingMergeTree`                   | `(hash)`                                             | forever   |
+| `block_txs`              | `ReplacingMergeTree(seen_date)`        | `(block_hash, tx_index)`                             | forever   |
+| `transactions`           | `ReplacingMergeTree(seen_date)`        | `(hash)`                                             | 14d       |
+| `block_events`           | `MergeTree`                            | `(block_number, block_hash, sensor_id, seen_at)`     | 14d       |
+| `tx_events`              | `MergeTree`                            | `(tx_hash, seen_at)`                                 | 14d       |
+| `peers`                  | `MergeTree`                            | `(sensor_id, node_id, seen_at)`                      | 14d       |
+| `peer_messages`          | `ReplacingMergeTree`                   | `(sensor_id, node_id, window_start, direction, msg)` | 14d       |
+| `peer_sessions`          | `ReplacingMergeTree`                   | `(sensor_id, node_id, connected_at)`                 | 14d       |
+| `block_total_difficulty` | `ReplacingMergeTree(total_difficulty)` | `(hash)`                                             | forever   |
+| `block_events_first`     | `AggregatingMergeTree`                 | `(block_number, block_hash, sensor_id, source)`      | 14d       |
+| `tx_events_first`        | `AggregatingMergeTree`                 | `(tx_hash)`                                          | 14d       |
+| `block_forks`            | `AggregatingMergeTree`                 | `(number)`                                           | forever   |
+| `peers_current`          | `ReplacingMergeTree(last_seen)`        | `(sensor_id, node_id)`                               | 14d       |
+| `reorg_detections`       | `MergeTree`                            | `(start_block, depth, detected_at)`                  | forever   |
+| `block_latency_metrics`  | `MergeTree`                            | `(scope, hours_analyzed, timestamp)`                 | forever   |
 
 **Retention is 14 days or forever, never anything in between.** Observations and
 anything derived from them expire at 14 days; the content-addressed facts and the
@@ -442,6 +470,8 @@ flowchart LR
 | `WriteTransactions`       | `transactions`, `tx_events`                                                                     | Event under either tx-event flag                      |
 | `WriteTransactionEvents`  | `tx_events`                                                                                     |                                                       |
 | `WritePeers`              | `peers`                                                                                         | Own ticker, not the 2s metrics tick                   |
+| `WritePeerMessages`       | `peer_messages`                                                                                 | `--peer-messages-interval` and on disconnect          |
+| `WritePeerSession`        | `peer_sessions`                                                                                 | On the p2p server's drop event                        |
 | `HasBlock`                | —                                                                                               | Reads `blocks` by hash, once per new header           |
 
 **A body is written only once it has been checked against its header.** The
@@ -513,11 +543,56 @@ streams — so events join to `peers` / `peers_current`. The retired Datastore
 backend used `peer.URLv4()` here, which is why peers and events could not be joined
 on that backend.
 
+### Peer traffic and sessions
+
+`peer_messages` records what each peer sends and is sent, not just which blocks
+and transactions it announced. Each connection counts, per message name and
+direction:
+
+- `messages`: items, as the handlers count them (hashes in an announcement,
+  headers in a response, transactions in a batch).
+- `packets` and `bytes`: wire messages and their payload sizes, counted where
+  messages are read and written, so the status handshake and message codes the
+  sensor has no handler for (`Unknown(0x0b)`) are counted too.
+
+Every `--peer-messages-interval` (1m) the sensor writes each connected peer's
+counts since its previous write, one row per message name and direction, and
+writes the remainder when the peer disconnects. A connection's windows are
+contiguous, never overlap and start on distinct milliseconds, so a retried
+insert repeats an identical row that `ReplacingMergeTree` collapses. A window
+with no traffic writes nothing.
+
+Only peers that complete the status exchange are recorded in either table.
+Connections that fail it, mostly peers of other networks found by discovery,
+write nothing.
+
+So a silent peer has no rows, which looks the same as no peer. `peer_sessions`
+tells them apart: one row per connection, written when it ends, with its
+connect and disconnect times and how it ended:
+
+- `sensor`: the sensor's handler returned an error (a message it rejected).
+  `reason` is that error.
+- `peer`: the peer sent a devp2p disconnect. `reason` is its disconnect reason,
+  or `unknown disconnect reason N` for a code devp2p doesn't name.
+- `network`: the connection closed or timed out without a disconnect message,
+  so either side may have caused it.
+
+The reason comes from the p2p server's drop event, which follows the eth
+protocol's return, so the session is held until then. The sensor ended a session
+only if the reason is its own handler's error: a handler that fails because the
+peer had already gone reports the peer's reason instead. Sessions open when the
+sensor stops are written as ended by the sensor with reason `sensor stopped`:
+on shutdown the sensor stops the p2p server, waits up to 5s for the connections
+to finish, records the drops it had already been told about with their own
+reason, and writes the rest before the database closes.
+Sent counts are taken when the write is attempted. Both tables are off by default
+(`--write-peer-messages`, `--write-peer-sessions`).
+
 ### Write volume
 
 Batch sizes are per table (`chBlockBatch` and friends): 5,000 blocks, 5,000 bodies,
 20,000 block-txs, 50,000 block events, 20,000 transactions, 50,000 tx events,
-2,000 peers — and `block_total_difficulty` reuses the 5,000 of bodies, its rows
+2,000 peers, 50,000 peer messages, 2,000 peer sessions — and `block_total_difficulty` reuses the 5,000 of bodies, its rows
 being at most one per block, the same cardinality.
 
 `tx_events` is the volume driver, and only its `hash_announce` rows are: every peer

@@ -125,6 +125,14 @@ type Conns struct {
 
 	// metrics tracks broadcast-related Prometheus metrics
 	metrics *metrics
+
+	// ended holds sessions whose protocol has returned until the p2p server
+	// reports why the peer was dropped.
+	ended *endedSessions
+
+	// running counts eth protocol connections that haven't finished, including
+	// ones still in the status exchange (see WaitForPeers).
+	running atomic.Int64
 }
 
 // setConnsDefaults sets default values for any unset options.
@@ -183,6 +191,7 @@ func NewConns(opts ConnsOptions) *Conns {
 		cacheOnlyValidated:         opts.CacheOnlyValidatedBlocks,
 		txValidator:                opts.TxValidator,
 		metrics:                    newMetrics(),
+		ended:                      newEndedSessions(),
 	}
 
 	for i := 0; i < opts.BroadcastWorkers; i++ {

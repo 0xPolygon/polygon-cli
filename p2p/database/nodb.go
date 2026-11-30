@@ -59,6 +59,14 @@ func (n *nodb) WriteTransactionEvents(ctx context.Context, peer *enode.Node, has
 func (n *nodb) WritePeers(ctx context.Context, peers []*p2p.Peer, tls time.Time) {
 }
 
+// WritePeerMessages does nothing.
+func (n *nodb) WritePeerMessages(ctx context.Context, peer *enode.Node, window PeerMessageWindow) {
+}
+
+// WritePeerSession does nothing.
+func (n *nodb) WritePeerSession(ctx context.Context, session PeerSession) {
+}
+
 // HasBlock always returns true to avoid re-fetching.
 func (n *nodb) HasBlock(ctx context.Context, hash common.Hash) bool {
 	return true
@@ -101,6 +109,16 @@ func (n *nodb) ShouldWriteFirstTransactionEvent() bool {
 
 // ShouldWritePeers returns false.
 func (n *nodb) ShouldWritePeers() bool {
+	return false
+}
+
+// ShouldWritePeerMessages returns false.
+func (n *nodb) ShouldWritePeerMessages() bool {
+	return false
+}
+
+// ShouldWritePeerSessions returns false.
+func (n *nodb) ShouldWritePeerSessions() bool {
 	return false
 }
 

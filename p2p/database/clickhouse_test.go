@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"net"
 	"os"
@@ -896,5 +897,96 @@ func TestClickHouseWritesBodyWithStateSyncTx(t *testing.T) {
 	}
 	if stateSyncRows != 0 {
 		t.Fatalf("state-sync transaction got %d transactions rows, want 0", stateSyncRows)
+	}
+}
+
+// TestClickHousePeerMessagesAndSessions writes a traffic window, including a
+// retried copy of it, and a session, and reads them back: the retried window
+// collapses to one row per message, and every column lands where the schema
+// expects it.
+func TestClickHousePeerMessagesAndSessions(t *testing.T) {
+	dsn := clickHouseDSN(t)
+	ctx := context.Background()
+	db := NewClickHouse(ctx, ClickHouseOptions{
+		DSN:                     dsn,
+		SensorID:                "test-sensor-peer-messages",
+		ShouldWritePeerMessages: true,
+		ShouldWritePeerSessions: true,
+	})
+
+	peer := testPeer(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	window := PeerMessageWindow{Start: start, End: start.Add(time.Minute), Counts: map[PeerMessageKey]MessageCounts{
+		{Direction: "received", Name: "GetBlockHeaders"}: {Messages: 4, Packets: 4, Bytes: 160},
+		{Direction: "sent", Name: "BlockHeaders"}:        {Messages: 4, Packets: 4, Bytes: 2400},
+	}}
+	db.WritePeerMessages(ctx, peer, window)
+	db.WritePeerMessages(ctx, peer, window)
+	db.WritePeerSession(ctx, PeerSession{
+		NodeID:         peer.ID().String(),
+		Name:           "bor/v2.0.0",
+		URL:            peer.URLv4(),
+		Inbound:        true,
+		EthVersion:     69,
+		ConnectedAt:    start,
+		DisconnectedAt: start.Add(time.Minute),
+		Initiator:      SessionInitiatorPeer,
+		Reason:         "too many peers",
+	})
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	conn := verifyConn(t, dsn)
+	t.Cleanup(func() {
+		for _, q := range []string{
+			"ALTER TABLE peer_messages DELETE WHERE sensor_id = 'test-sensor-peer-messages' SETTINGS mutations_sync = 1",
+			"ALTER TABLE peer_sessions DELETE WHERE sensor_id = 'test-sensor-peer-messages' SETTINGS mutations_sync = 1",
+		} {
+			if err := conn.Exec(context.Background(), q); err != nil {
+				t.Logf("cleanup: %v", err)
+			}
+		}
+	})
+
+	nodeID := peer.ID().String()
+	rows, err := conn.Query(ctx, `
+		SELECT toString(direction), msg, messages, packets, bytes, toFloat64(window_end - window_start)
+		FROM peer_messages FINAL
+		WHERE sensor_id = 'test-sensor-peer-messages' AND node_id = ?
+		ORDER BY direction, msg`, nodeID)
+	if err != nil {
+		t.Fatalf("query peer_messages: %v", err)
+	}
+	var got []string
+	for rows.Next() {
+		var direction, msg string
+		var messages, packets, bytes uint64
+		var seconds float64
+		if err := rows.Scan(&direction, &msg, &messages, &packets, &bytes, &seconds); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, fmt.Sprintf("%s %s %d/%d/%d %.0fs", direction, msg, messages, packets, bytes, seconds))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"received GetBlockHeaders 4/4/160 60s", "sent BlockHeaders 4/4/2400 60s"}
+	if strings.Join(got, "; ") != strings.Join(want, "; ") {
+		t.Fatalf("peer_messages = %v, want %v", got, want)
+	}
+
+	var initiator, reason string
+	var inbound bool
+	var version uint8
+	if err := conn.QueryRow(ctx, `
+		SELECT toString(initiator), reason, inbound, eth_version
+		FROM peer_sessions FINAL
+		WHERE sensor_id = 'test-sensor-peer-messages' AND node_id = ?`, nodeID,
+	).Scan(&initiator, &reason, &inbound, &version); err != nil {
+		t.Fatalf("query peer_sessions: %v", err)
+	}
+	if initiator != "peer" || reason != "too many peers" || !inbound || version != 69 {
+		t.Fatalf("session = %s %q inbound=%v eth/%d", initiator, reason, inbound, version)
 	}
 }

@@ -273,6 +273,8 @@ polycli p2p sensor amoy-nodes.json \
   -n, --network-id uint                      filter discovered nodes by this network ID
       --no-discovery                         disable P2P peer discovery
       --parents-cache-ttl duration           time to live for parent hash cache entries (0 for no expiration) (default 5m0s)
+      --peer-messages-interval duration      how often to write per-peer message counts (requires --write-peer-messages);
+                                             each write is one row per message type and direction a peer used (default 1m0s)
       --peer-snapshot-interval duration      how often to persist the connected-peer set (requires --write-peers); lower
                                              values multiply write volume by up to --max-peers rows per tick (default 30s)
       --port int                             TCP network listening port (default 30303)
@@ -299,6 +301,11 @@ polycli p2p sensor amoy-nodes.json \
   -B, --write-blocks                         write blocks to database (default true)
       --write-first-block-event              write one block event on first-seen only; ignored when --write-block-events is set
       --write-first-tx-event                 write one transaction event on first-seen only; ignored when --write-tx-events is set
+      --write-peer-messages                  write per-peer message counts (items, packets and payload bytes per message
+                                             type and direction) to the database every --peer-messages-interval and when a
+                                             peer disconnects
+      --write-peer-sessions                  write a row per ended peer connection with its connect and disconnect times,
+                                             the disconnect reason, and whether the sensor, the peer, or the network ended it
       --write-peers                          write peers to database (default true)
       --write-tx-events                      write transaction events to database (this option can significantly increase CPU and memory usage) (default true)
   -t, --write-txs                            write transactions to database (this option can significantly increase CPU and memory usage) (default true)

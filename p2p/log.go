@@ -156,6 +156,11 @@ type PeerMessages struct {
 	Sent            MessageCount
 	PacketsReceived MessageCount
 	PacketsSent     MessageCount
+
+	// window holds the same item counts by message name, together with the
+	// wire packets and bytes counted by trafficRW, since the last database
+	// flush. Nil when peer messages aren't being written.
+	window *peerTraffic
 }
 
 // NewPeerMessages creates a new PeerMessages instance.
@@ -167,12 +172,14 @@ func NewPeerMessages() *PeerMessages {
 func (pm *PeerMessages) IncrementReceived(name string, count int64) {
 	pm.Received.IncrementByName(name, count)
 	pm.PacketsReceived.IncrementByName(name, 1)
+	pm.window.addMessages(MsgReceived, name, uint64(count))
 }
 
 // IncrementSent increments the sent message count.
 func (pm *PeerMessages) IncrementSent(name string, count int64) {
 	pm.Sent.IncrementByName(name, count)
 	pm.PacketsSent.IncrementByName(name, 1)
+	pm.window.addMessages(MsgSent, name, uint64(count))
 }
 
 // Load returns a snapshot of all message counts.

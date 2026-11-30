@@ -20,6 +20,7 @@ import (
 // chFlags selects the write settings for a disconnected ClickHouse.
 type chFlags struct {
 	blocks, blockEvents, firstBlockEvent, txs, txEvents, firstTxEvent, peers bool
+	peerMessages, peerSessions                                               bool
 }
 
 func disconnectedClickHouse(f chFlags) *ClickHouse {
@@ -31,10 +32,12 @@ func disconnectedClickHouse(f chFlags) *ClickHouse {
 		shouldWriteTransactionEvents:     f.txEvents,
 		shouldWriteFirstTransactionEvent: f.firstTxEvent,
 		shouldWritePeers:                 f.peers,
+		shouldWritePeerMessages:          f.peerMessages,
+		shouldWritePeerSessions:          f.peerSessions,
 	}
 }
 
-var allOn = chFlags{blocks: true, blockEvents: true, txs: true, txEvents: true, peers: true}
+var allOn = chFlags{blocks: true, blockEvents: true, txs: true, txEvents: true, peers: true, peerMessages: true, peerSessions: true}
 
 // TestDiscardedCountsOnlyEnabledRows checks, for every write method, that a
 // disconnected ClickHouse counts exactly the rows it would have written with
@@ -57,6 +60,12 @@ func TestDiscardedCountsOnlyEnabledRows(t *testing.T) {
 	anns := []BlockAnnouncement{ann, ann, ann}
 	hashes := []common.Hash{{1}, {2}}
 	peers := []*p2p.Peer{p2p.NewPeer(peer.ID(), "a", nil), p2p.NewPeer(testPeer(t).ID(), "b", nil)}
+	window := PeerMessageWindow{Start: now, End: now.Add(time.Minute), Counts: map[PeerMessageKey]MessageCounts{
+		{Direction: "received", Name: "NewBlockHashes"}:  {Messages: 3, Packets: 1, Bytes: 120},
+		{Direction: "received", Name: "GetBlockHeaders"}: {Messages: 1, Packets: 1, Bytes: 12},
+		{Direction: "sent", Name: "BlockHeaders"}:        {Messages: 1, Packets: 1, Bytes: 600},
+	}}
+	session := PeerSession{NodeID: peer.ID().String(), ConnectedAt: now, DisconnectedAt: now, Initiator: SessionInitiatorPeer}
 
 	cases := []struct {
 		name  string
@@ -107,6 +116,15 @@ func TestDiscardedCountsOnlyEnabledRows(t *testing.T) {
 		{"peers on", allOn, func(c *ClickHouse) { c.WritePeers(ctx, peers, now) }, 2},
 		{"peers off", chFlags{}, func(c *ClickHouse) { c.WritePeers(ctx, peers, now) }, 0},
 
+		// WritePeerMessages: one row per message type and direction.
+		{"peer messages on", allOn, func(c *ClickHouse) { c.WritePeerMessages(ctx, peer, window) }, 3},
+		{"peer messages empty window", allOn, func(c *ClickHouse) { c.WritePeerMessages(ctx, peer, PeerMessageWindow{}) }, 0},
+		{"peer messages off", chFlags{peerSessions: true}, func(c *ClickHouse) { c.WritePeerMessages(ctx, peer, window) }, 0},
+
+		// WritePeerSession: one row.
+		{"peer session on", allOn, func(c *ClickHouse) { c.WritePeerSession(ctx, session) }, 1},
+		{"peer session off", chFlags{peerMessages: true}, func(c *ClickHouse) { c.WritePeerSession(ctx, session) }, 0},
+
 		// WriteBlockHashFirstSeen writes nothing; the first-seen rollup is derived.
 		{"hash first seen", allOn, func(c *ClickHouse) { c.WriteBlockHashFirstSeen(ctx, peer, ann.Hash, now) }, 0},
 	}
@@ -130,6 +148,7 @@ func TestClickHouseSettingsGetters(t *testing.T) {
 		shouldWriteFirstBlockEvent:       true,
 		shouldWriteTransactionEvents:     true,
 		shouldWriteFirstTransactionEvent: true,
+		shouldWritePeerSessions:          true,
 	}
 	if c.MaxConcurrentWrites() != 7 {
 		t.Errorf("MaxConcurrentWrites = %d, want 7", c.MaxConcurrentWrites())
@@ -142,6 +161,8 @@ func TestClickHouseSettingsGetters(t *testing.T) {
 		"ShouldWriteTransactionEvents":     {c.ShouldWriteTransactionEvents(), true},
 		"ShouldWriteFirstTransactionEvent": {c.ShouldWriteFirstTransactionEvent(), true},
 		"ShouldWritePeers":                 {c.ShouldWritePeers(), false},
+		"ShouldWritePeerMessages":          {c.ShouldWritePeerMessages(), false},
+		"ShouldWritePeerSessions":          {c.ShouldWritePeerSessions(), true},
 	} {
 		if got[0] != got[1] {
 			t.Errorf("%s = %v, want %v", name, got[0], got[1])

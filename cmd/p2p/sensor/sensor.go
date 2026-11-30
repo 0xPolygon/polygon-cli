@@ -54,6 +54,9 @@ type (
 		ShouldWriteFirstTransactionEvent bool
 		ShouldWritePeers                 bool
 		PeerSnapshotInterval             time.Duration
+		ShouldWritePeerMessages          bool
+		PeerMessagesInterval             time.Duration
+		ShouldWritePeerSessions          bool
 		ShouldBroadcastTx                bool
 		ShouldBroadcastTxHashes          bool
 		ShouldBroadcastBlocks            bool
@@ -209,6 +212,9 @@ var SensorCmd = &cobra.Command{
 		if inputSensorParams.ClickHouseFlushInterval <= 0 {
 			return errors.New("--clickhouse-flush-interval must be greater than zero")
 		}
+		if inputSensorParams.ShouldWritePeerMessages && inputSensorParams.PeerMessagesInterval <= 0 {
+			return errors.New("--peer-messages-interval must be greater than zero")
+		}
 
 		return nil
 	},
@@ -356,12 +362,48 @@ var SensorCmd = &cobra.Command{
 		if err = server.Start(); err != nil {
 			return err
 		}
-		defer stopServer(&server)
-		defer conns.Close()
-
-		events := make(chan *ethp2p.PeerEvent)
+		// Buffered so a slow periodic write in the loop below doesn't stall the
+		// p2p server, which waits for every subscriber to take each event.
+		events := make(chan *ethp2p.PeerEvent, 256)
 		sub := server.SubscribeEvents(events)
-		defer sub.Unsubscribe()
+		writeDroppedSession := func(event *ethp2p.PeerEvent) {
+			if event.Type != ethp2p.PeerEventTypeDrop {
+				return
+			}
+			if session, ok := conns.PeerDropped(event.Peer, event.Error); ok {
+				db.WritePeerSession(ctx, session)
+			}
+		}
+
+		// Runs before the database closes. Drop events stop being read before the
+		// server stops, so the disconnects it makes while stopping are recorded as
+		// the sensor stopping rather than as the peers' own reason.
+		defer func() {
+			sub.Unsubscribe()
+			conns.Close()
+			stopServer(&server)
+			if !inputSensorParams.ShouldWritePeerMessages && !inputSensorParams.ShouldWritePeerSessions {
+				return
+			}
+			// stopServer gives up after a timeout, so wait for the connections
+			// themselves: each records its last traffic window and session as it
+			// finishes, and anything recorded after the database closes is lost.
+			if n := conns.WaitForPeers(peerShutdownTimeout); n > 0 {
+				log.Warn().Int64("peers", n).Msg("Peers still connected at shutdown; their last traffic and sessions won't be written")
+			}
+			// Drops received before the server began stopping keep their reason.
+			for drained := false; !drained; {
+				select {
+				case event := <-events:
+					writeDroppedSession(event)
+				default:
+					drained = true
+				}
+			}
+			for _, session := range conns.EndedSessions() {
+				db.WritePeerSession(ctx, session)
+			}
+		}()
 
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -371,6 +413,16 @@ var SensorCmd = &cobra.Command{
 		// and "who is connected now" does not need that resolution.
 		peerSnapshotTicker := time.NewTicker(inputSensorParams.PeerSnapshotInterval)
 		defer peerSnapshotTicker.Stop()
+
+		// Each tick writes every connected peer's message counts since the previous
+		// one; a peer's last window is written when it disconnects. A nil channel
+		// never fires, so with peer messages off there is no tick.
+		var peerMessagesTick <-chan time.Time
+		if inputSensorParams.ShouldWritePeerMessages {
+			peerMessagesTicker := time.NewTicker(inputSensorParams.PeerMessagesInterval)
+			defer peerMessagesTicker.Stop()
+			peerMessagesTick = peerMessagesTicker.C
+		}
 
 		if inputSensorParams.ShouldRunPprof {
 			go handlePprof()
@@ -393,11 +445,14 @@ var SensorCmd = &cobra.Command{
 				writePeers(peers)
 			case <-peerSnapshotTicker.C:
 				db.WritePeers(ctx, server.Peers(), time.Now())
+			case <-peerMessagesTick:
+				conns.FlushPeerMessages(ctx, time.Now())
 			case <-ctx.Done():
 				log.Info().Msg("Stopping sensor")
 				return nil
 			case event := <-events:
 				log.Debug().Any("event", event).Send()
+				writeDroppedSession(event)
 			case err := <-sub.Err():
 				log.Error().Err(err).Send()
 			}
@@ -416,6 +471,10 @@ func writePeers(peers []*ethp2p.Peer) {
 		log.Error().Err(err).Msg("Failed to write nodes to file")
 	}
 }
+
+// peerShutdownTimeout bounds how long shutdown waits for peer connections to
+// finish after the p2p server has stopped.
+const peerShutdownTimeout = 5 * time.Second
 
 // stopServer stops the p2p server with a timeout to avoid hanging on shutdown.
 // This is necessary because go-ethereum's discovery shutdown can deadlock.
@@ -543,6 +602,8 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 			ShouldWriteTransactionEvents:     inputSensorParams.ShouldWriteTransactionEvents,
 			ShouldWriteFirstTransactionEvent: inputSensorParams.ShouldWriteFirstTransactionEvent,
 			ShouldWritePeers:                 inputSensorParams.ShouldWritePeers,
+			ShouldWritePeerMessages:          inputSensorParams.ShouldWritePeerMessages,
+			ShouldWritePeerSessions:          inputSensorParams.ShouldWritePeerSessions,
 			FlushInterval:                    inputSensorParams.ClickHouseFlushInterval,
 		}), nil
 	case "json":
@@ -555,6 +616,8 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 			ShouldWriteTransactions:      inputSensorParams.ShouldWriteTransactions,
 			ShouldWriteTransactionEvents: inputSensorParams.ShouldWriteTransactionEvents,
 			ShouldWritePeers:             inputSensorParams.ShouldWritePeers,
+			ShouldWritePeerMessages:      inputSensorParams.ShouldWritePeerMessages,
+			ShouldWritePeerSessions:      inputSensorParams.ShouldWritePeerSessions,
 		}), nil
 	case "none":
 		return database.NoDatabase(), nil
@@ -601,6 +664,16 @@ will result in less chance of missing data but can significantly increase memory
 	f.DurationVar(&inputSensorParams.PeerSnapshotInterval, "peer-snapshot-interval", 30*time.Second,
 		`how often to persist the connected-peer set (requires --write-peers); lower
 values multiply write volume by up to --max-peers rows per tick`)
+	f.BoolVar(&inputSensorParams.ShouldWritePeerMessages, "write-peer-messages", false,
+		`write per-peer message counts (items, packets and payload bytes per message
+type and direction) to the database every --peer-messages-interval and when a
+peer disconnects`)
+	f.DurationVar(&inputSensorParams.PeerMessagesInterval, "peer-messages-interval", time.Minute,
+		`how often to write per-peer message counts (requires --write-peer-messages);
+each write is one row per message type and direction a peer used`)
+	f.BoolVar(&inputSensorParams.ShouldWritePeerSessions, "write-peer-sessions", false,
+		`write a row per ended peer connection with its connect and disconnect times,
+the disconnect reason, and whether the sensor, the peer, or the network ended it`)
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTx, "broadcast-txs", false, "broadcast full transactions to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTxHashes, "broadcast-tx-hashes", false, "broadcast transaction hashes to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastBlocks, "broadcast-blocks", false, "broadcast full blocks to peers")

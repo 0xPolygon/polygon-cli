@@ -34,6 +34,60 @@ func Hashes(anns []BlockAnnouncement) []common.Hash {
 	return hashes
 }
 
+// PeerMessageKey identifies one message type in one direction on a peer
+// connection. Direction is "received" or "sent"; Name is the eth message name
+// (e.g. NewBlockHashes, GetBlockHeaders) or Unknown(0xNN) for codes the sensor
+// doesn't recognise.
+type PeerMessageKey struct {
+	Direction string
+	Name      string
+}
+
+// MessageCounts is the traffic for one PeerMessageKey over a window. Messages
+// counts items as the handlers see them (e.g. hashes in an announcement,
+// headers in a response); Packets counts wire messages; Bytes is the sum of
+// their payload sizes.
+type MessageCounts struct {
+	Messages uint64
+	Packets  uint64
+	Bytes    uint64
+}
+
+// PeerMessageWindow is the traffic exchanged with one peer between Start and
+// End. Consecutive windows for a connection are contiguous and don't overlap;
+// a window with no traffic has no counts.
+type PeerMessageWindow struct {
+	Start  time.Time
+	End    time.Time
+	Counts map[PeerMessageKey]MessageCounts
+}
+
+// Who ended a peer session.
+const (
+	// SessionInitiatorSensor: the sensor's protocol handler returned an error,
+	// e.g. a failed status exchange or a message it rejected.
+	SessionInitiatorSensor = "sensor"
+	// SessionInitiatorPeer: the peer sent a devp2p disconnect with a reason.
+	SessionInitiatorPeer = "peer"
+	// SessionInitiatorNetwork: the connection closed or timed out without a
+	// disconnect message, so either side may have caused it.
+	SessionInitiatorNetwork = "network"
+)
+
+// PeerSession is one eth protocol connection with a peer, from the start of the
+// protocol to the disconnect.
+type PeerSession struct {
+	NodeID         string
+	Name           string
+	URL            string
+	Inbound        bool
+	EthVersion     uint
+	ConnectedAt    time.Time
+	DisconnectedAt time.Time
+	Initiator      string
+	Reason         string
+}
+
 // Database represents a database solution to write block and transaction data
 // to. To use another database solution, just implement these methods and
 // update the sensor to use the new connection.
@@ -91,6 +145,14 @@ type Database interface {
 	// WritePeers will write the connected peers to the database.
 	WritePeers(context.Context, []*p2p.Peer, time.Time)
 
+	// WritePeerMessages writes one traffic window for a peer if
+	// ShouldWritePeerMessages returns true. Each key with counts is one row.
+	WritePeerMessages(context.Context, *enode.Node, PeerMessageWindow)
+
+	// WritePeerSession writes an ended peer session if ShouldWritePeerSessions
+	// returns true.
+	WritePeerSession(context.Context, PeerSession)
+
 	// HasBlock will return whether the block is in the database. If the database
 	// client has not been initialized this will always return true.
 	HasBlock(context.Context, common.Hash) bool
@@ -103,6 +165,8 @@ type Database interface {
 	ShouldWriteTransactionEvents() bool
 	ShouldWriteFirstTransactionEvent() bool
 	ShouldWritePeers() bool
+	ShouldWritePeerMessages() bool
+	ShouldWritePeerSessions() bool
 
 	// NodeList will return a list of enode URLs.
 	NodeList(ctx context.Context, limit int) ([]string, error)
