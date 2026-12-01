@@ -167,8 +167,9 @@ type Database interface {
 
 	// WriteSensor records the sensor's own identity if ShouldWriteSensor returns
 	// true. The sensor calls it at startup, on every peer snapshot and on
-	// shutdown, so SeenAt shows when it was last running. The shutdown call's
-	// context is not the cancelled command context.
+	// shutdown, so SeenAt shows when it was last running. The shutdown call
+	// comes after the p2p server has stopped, with the URL from the last
+	// snapshot and a context that is never cancelled.
 	WriteSensor(context.Context, SensorInfo)
 
 	// HasBlock will return whether the block is in the database. If the database

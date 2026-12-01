@@ -1014,7 +1014,7 @@ func TestClickHousePeerMessagesAndSessions(t *testing.T) {
 
 // TestClickHouseSensor writes the sensor's identity from two runs, as a
 // restart would, each in its own insert and so its own part, and reads back
-// one row per node ID with the later seen_at.
+// one row per node ID with the later run's seen_at, URL and start.
 func TestClickHouseSensor(t *testing.T) {
 	dsn := clickHouseDSN(t)
 	ctx := context.Background()
@@ -1029,13 +1029,15 @@ func TestClickHouseSensor(t *testing.T) {
 		StartedAt: started,
 		SeenAt:    started,
 	}
-	for _, seenAt := range []time.Time{started, started.Add(30 * time.Second)} {
+	for i, url := range []string{"enode://local@127.0.0.1:30303", self.URLv4()} {
 		db := NewClickHouse(ctx, ClickHouseOptions{
 			DSN:               dsn,
 			SensorID:          "test-sensor-self",
 			ShouldWriteSensor: true,
 		})
-		info.SeenAt = seenAt
+		info.URL = url
+		info.StartedAt = started.Add(time.Duration(i) * time.Minute)
+		info.SeenAt = info.StartedAt.Add(30 * time.Second)
 		db.WriteSensor(ctx, info)
 		if err := db.Close(); err != nil {
 			t.Fatalf("close db: %v", err)
@@ -1053,15 +1055,16 @@ func TestClickHouseSensor(t *testing.T) {
 	var rows uint64
 	var url, version string
 	var networkID uint64
-	var seenAt time.Time
+	var startedAt, seenAt time.Time
 	if err := conn.QueryRow(ctx, `
-		SELECT count(), any(url), any(version), any(network_id), max(seen_at)
+		SELECT count(), any(url), any(version), any(network_id), any(started_at), any(seen_at)
 		FROM sensors FINAL
 		WHERE sensor_id = 'test-sensor-self' AND node_id = ?`, info.NodeID,
-	).Scan(&rows, &url, &version, &networkID, &seenAt); err != nil {
+	).Scan(&rows, &url, &version, &networkID, &startedAt, &seenAt); err != nil {
 		t.Fatalf("query sensors: %v", err)
 	}
-	if rows != 1 || url != info.URL || version != "v0.0.0-test" || networkID != 137 || !seenAt.Equal(info.SeenAt) {
-		t.Fatalf("sensors = %d rows, %s %s %d %v", rows, url, version, networkID, seenAt)
+	if rows != 1 || url != self.URLv4() || version != "v0.0.0-test" || networkID != 137 ||
+		!startedAt.Equal(info.StartedAt) || !seenAt.Equal(info.SeenAt) {
+		t.Fatalf("sensors = %d rows, %s %s %d %v %v", rows, url, version, networkID, startedAt, seenAt)
 	}
 }

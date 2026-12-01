@@ -365,22 +365,25 @@ var SensorCmd = &cobra.Command{
 		if err = server.Start(); err != nil {
 			return err
 		}
-		startedAt := time.Now()
-		writeSensor := func(ctx context.Context) {
+		sensor := database.SensorInfo{
+			NodeID:    server.Self().ID().String(),
+			Version:   version.Version,
+			NetworkID: inputSensorParams.NetworkID,
+			StartedAt: time.Now(),
+		}
+		// The URL is only refreshed while the server runs: once it has stopped,
+		// NAT is torn down and its local record is no longer the sensor's address.
+		writeSensor := func(ctx context.Context, running bool) {
 			if !db.ShouldWriteSensor() {
 				return
 			}
-			self := server.Self()
-			db.WriteSensor(ctx, database.SensorInfo{
-				NodeID:    self.ID().String(),
-				URL:       self.URLv4(),
-				Version:   version.Version,
-				NetworkID: inputSensorParams.NetworkID,
-				StartedAt: startedAt,
-				SeenAt:    time.Now(),
-			})
+			if running {
+				sensor.URL = server.Self().URLv4()
+			}
+			sensor.SeenAt = time.Now()
+			db.WriteSensor(ctx, sensor)
 		}
-		writeSensor(ctx)
+		writeSensor(ctx, true)
 		// Buffered so a slow periodic write in the loop below doesn't stall the
 		// p2p server, which waits for every subscriber to take each event.
 		events := make(chan *ethp2p.PeerEvent, 256)
@@ -405,8 +408,8 @@ var SensorCmd = &cobra.Command{
 			sctx, cancel := context.WithTimeout(sctx, peerShutdownTimeout)
 			defer cancel()
 			// Last, so seen_at is when the sensor stopped rather than its last
-			// snapshot.
-			defer writeSensor(sctx)
+			// snapshot. sctx may have run out by then; the row only needs enqueuing.
+			defer writeSensor(context.WithoutCancel(ctx), false)
 
 			conns.Close()
 			if !db.ShouldWritePeerMessages() && !db.ShouldWritePeerSessions() {
@@ -457,7 +460,7 @@ var SensorCmd = &cobra.Command{
 				writePeers(peers)
 			case <-peerSnapshotTicker.C:
 				db.WritePeers(ctx, server.Peers(), time.Now())
-				writeSensor(ctx)
+				writeSensor(ctx, true)
 			case <-peerMessagesTick:
 				conns.FlushPeerMessages(ctx, time.Now())
 			case <-ctx.Done():
@@ -738,9 +741,9 @@ each write is one row per message type and direction a peer used`)
 		`write a row per ended peer connection with its connect and disconnect times,
 the disconnect reason, and whether the sensor, the peer, or the network ended it`)
 	f.BoolVar(&inputSensorParams.ShouldWriteSensor, "write-sensor", false,
-		`write the sensor's own node ID, enode URL and version to the database at
-startup, every --peer-snapshot-interval and on shutdown, so its rows can be told
-apart from peers`)
+		`write sensor's own node ID, enode URL, version and network ID to database at
+startup, every --peer-snapshot-interval and on shutdown, so other sensors can
+tell its rows apart from peers`)
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTx, "broadcast-txs", false, "broadcast full transactions to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTxHashes, "broadcast-tx-hashes", false, "broadcast transaction hashes to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastBlocks, "broadcast-blocks", false, "broadcast full blocks to peers")
