@@ -366,7 +366,7 @@ var SensorCmd = &cobra.Command{
 			return err
 		}
 		startedAt := time.Now()
-		writeSensor := func() {
+		writeSensor := func(ctx context.Context) {
 			if !db.ShouldWriteSensor() {
 				return
 			}
@@ -380,7 +380,7 @@ var SensorCmd = &cobra.Command{
 				SeenAt:    time.Now(),
 			})
 		}
-		writeSensor()
+		writeSensor(ctx)
 		// Buffered so a slow periodic write in the loop below doesn't stall the
 		// p2p server, which waits for every subscriber to take each event.
 		events := make(chan *ethp2p.PeerEvent, 256)
@@ -406,7 +406,7 @@ var SensorCmd = &cobra.Command{
 			defer cancel()
 			// Last, so seen_at is when the sensor stopped rather than its last
 			// snapshot.
-			defer writeSensor()
+			defer writeSensor(sctx)
 
 			conns.Close()
 			if !db.ShouldWritePeerMessages() && !db.ShouldWritePeerSessions() {
@@ -457,7 +457,7 @@ var SensorCmd = &cobra.Command{
 				writePeers(peers)
 			case <-peerSnapshotTicker.C:
 				db.WritePeers(ctx, server.Peers(), time.Now())
-				writeSensor()
+				writeSensor(ctx)
 			case <-peerMessagesTick:
 				conns.FlushPeerMessages(ctx, time.Now())
 			case <-ctx.Done():

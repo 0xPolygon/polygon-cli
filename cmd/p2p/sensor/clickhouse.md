@@ -484,7 +484,7 @@ flowchart LR
 | `WritePeers`              | `peers`                                                                                         | Own ticker, not the 2s metrics tick                   |
 | `WritePeerMessages`       | `peer_messages`                                                                                 | `--peer-messages-interval` and on disconnect          |
 | `WritePeerSession`        | `peer_sessions`                                                                                 | On the p2p server's drop event                        |
-| `WriteSensor`             | `sensors`                                                                                       | At startup and on every peer snapshot                 |
+| `WriteSensor`             | `sensors`                                                                                       | At startup, every peer snapshot and on shutdown       |
 | `HasBlock`                | —                                                                                               | Reads `blocks` by hash, once per new header           |
 
 **A body is written only once it has been checked against its header.** The
@@ -636,7 +636,8 @@ can be filtered out with `node_id NOT IN (SELECT node_id FROM sensors)`.
 
 The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it
 with `FINAL` for one row per identity with its latest `seen_at`, which doubles as
-when that sensor last ran. A row lost to a database outage is replaced by the
+when that sensor last ran. It is not a history of runs: a restart with the same
+key replaces the row, so `started_at` is only the latest run's start. A row lost to a database outage is replaced by the
 next snapshot, and the URL follows the address NAT discovers after startup: the
 startup row can still hold a local address, so read the URL with `FINAL` or
 `argMax(url, seen_at)`, not `any`. It

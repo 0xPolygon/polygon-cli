@@ -852,7 +852,8 @@ func (c *ClickHouse) WritePeerSession(ctx context.Context, session PeerSession) 
 }
 
 // WriteSensor enqueues a row with the sensor's own identity. Every call writes
-// one, so a row lost to an outage is replaced by the next peer snapshot.
+// one, so a row lost to an outage is replaced by the next peer snapshot or the
+// shutdown write.
 func (c *ClickHouse) WriteSensor(ctx context.Context, sensor SensorInfo) {
 	if !c.shouldWriteSensor {
 		return

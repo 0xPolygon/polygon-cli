@@ -166,8 +166,9 @@ type Database interface {
 	WritePeerSession(context.Context, PeerSession)
 
 	// WriteSensor records the sensor's own identity if ShouldWriteSensor returns
-	// true. The sensor calls it at startup and on every peer snapshot, so SeenAt
-	// shows when it was last running.
+	// true. The sensor calls it at startup, on every peer snapshot and on
+	// shutdown, so SeenAt shows when it was last running. The shutdown call's
+	// context is not the cancelled command context.
 	WriteSensor(context.Context, SensorInfo)
 
 	// HasBlock will return whether the block is in the database. If the database
