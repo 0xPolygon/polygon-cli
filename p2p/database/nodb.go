@@ -67,6 +67,10 @@ func (n *nodb) WritePeerMessages(ctx context.Context, peer *enode.Node, window P
 func (n *nodb) WritePeerSession(ctx context.Context, session PeerSession) {
 }
 
+// WriteSensor does nothing.
+func (n *nodb) WriteSensor(ctx context.Context, sensor SensorInfo) {
+}
+
 // HasBlock always returns true to avoid re-fetching.
 func (n *nodb) HasBlock(ctx context.Context, hash common.Hash) bool {
 	return true
@@ -119,6 +123,11 @@ func (n *nodb) ShouldWritePeerMessages() bool {
 
 // ShouldWritePeerSessions returns false.
 func (n *nodb) ShouldWritePeerSessions() bool {
+	return false
+}
+
+// ShouldWriteSensor returns false.
+func (n *nodb) ShouldWriteSensor() bool {
 	return false
 }
 

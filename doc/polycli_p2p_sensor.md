@@ -307,6 +307,9 @@ polycli p2p sensor amoy-nodes.json \
       --write-peer-sessions                  write a row per ended peer connection with its connect and disconnect times,
                                              the disconnect reason, and whether the sensor, the peer, or the network ended it
       --write-peers                          write peers to database (default true)
+      --write-sensor                         write the sensor's own node ID, enode URL and version to the database at
+                                             startup and every --peer-snapshot-interval, so its rows can be told apart from
+                                             peers
       --write-tx-events                      write transaction events to database (this option can significantly increase CPU and memory usage) (default true)
   -t, --write-txs                            write transactions to database (this option can significantly increase CPU and memory usage) (default true)
 ```

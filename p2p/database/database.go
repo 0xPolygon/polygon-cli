@@ -88,6 +88,18 @@ type PeerSession struct {
 	Reason         string
 }
 
+// SensorInfo identifies the running sensor. NodeID and URL are its own devp2p
+// identity, the same form peer rows use for remote peers, so consumers can tell
+// a sensor apart from the peers it connects to, including other sensors.
+type SensorInfo struct {
+	NodeID    string
+	URL       string
+	Version   string
+	NetworkID uint64
+	StartedAt time.Time
+	SeenAt    time.Time
+}
+
 // Database represents a database solution to write block and transaction data
 // to. To use another database solution, just implement these methods and
 // update the sensor to use the new connection.
@@ -153,6 +165,11 @@ type Database interface {
 	// returns true.
 	WritePeerSession(context.Context, PeerSession)
 
+	// WriteSensor records the sensor's own identity if ShouldWriteSensor returns
+	// true. The sensor calls it at startup and on every peer snapshot, so SeenAt
+	// shows when it was last running.
+	WriteSensor(context.Context, SensorInfo)
+
 	// HasBlock will return whether the block is in the database. If the database
 	// client has not been initialized this will always return true.
 	HasBlock(context.Context, common.Hash) bool
@@ -167,6 +184,7 @@ type Database interface {
 	ShouldWritePeers() bool
 	ShouldWritePeerMessages() bool
 	ShouldWritePeerSessions() bool
+	ShouldWriteSensor() bool
 
 	// NodeList will return a list of enode URLs.
 	NodeList(ctx context.Context, limit int) ([]string, error)

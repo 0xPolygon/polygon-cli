@@ -20,7 +20,7 @@ import (
 // chFlags selects the write settings for a disconnected ClickHouse.
 type chFlags struct {
 	blocks, blockEvents, firstBlockEvent, txs, txEvents, firstTxEvent, peers bool
-	peerMessages, peerSessions                                               bool
+	peerMessages, peerSessions, sensor                                       bool
 }
 
 func disconnectedClickHouse(f chFlags) *ClickHouse {
@@ -34,10 +34,11 @@ func disconnectedClickHouse(f chFlags) *ClickHouse {
 		shouldWritePeers:                 f.peers,
 		shouldWritePeerMessages:          f.peerMessages,
 		shouldWritePeerSessions:          f.peerSessions,
+		shouldWriteSensor:                f.sensor,
 	}
 }
 
-var allOn = chFlags{blocks: true, blockEvents: true, txs: true, txEvents: true, peers: true, peerMessages: true, peerSessions: true}
+var allOn = chFlags{blocks: true, blockEvents: true, txs: true, txEvents: true, peers: true, peerMessages: true, peerSessions: true, sensor: true}
 
 // TestDiscardedCountsOnlyEnabledRows checks, for every write method, that a
 // disconnected ClickHouse counts exactly the rows it would have written with
@@ -125,6 +126,10 @@ func TestDiscardedCountsOnlyEnabledRows(t *testing.T) {
 		{"peer session on", allOn, func(c *ClickHouse) { c.WritePeerSession(ctx, session) }, 1},
 		{"peer session off", chFlags{peerMessages: true}, func(c *ClickHouse) { c.WritePeerSession(ctx, session) }, 0},
 
+		// WriteSensor: one row per call.
+		{"sensor on", allOn, func(c *ClickHouse) { c.WriteSensor(ctx, SensorInfo{NodeID: peer.ID().String()}) }, 1},
+		{"sensor off", chFlags{peers: true}, func(c *ClickHouse) { c.WriteSensor(ctx, SensorInfo{NodeID: peer.ID().String()}) }, 0},
+
 		// WriteBlockHashFirstSeen writes nothing; the first-seen rollup is derived.
 		{"hash first seen", allOn, func(c *ClickHouse) { c.WriteBlockHashFirstSeen(ctx, peer, ann.Hash, now) }, 0},
 	}
@@ -149,6 +154,7 @@ func TestClickHouseSettingsGetters(t *testing.T) {
 		shouldWriteTransactionEvents:     true,
 		shouldWriteFirstTransactionEvent: true,
 		shouldWritePeerSessions:          true,
+		shouldWriteSensor:                true,
 	}
 	if c.MaxConcurrentWrites() != 7 {
 		t.Errorf("MaxConcurrentWrites = %d, want 7", c.MaxConcurrentWrites())
@@ -163,6 +169,7 @@ func TestClickHouseSettingsGetters(t *testing.T) {
 		"ShouldWritePeers":                 {c.ShouldWritePeers(), false},
 		"ShouldWritePeerMessages":          {c.ShouldWritePeerMessages(), false},
 		"ShouldWritePeerSessions":          {c.ShouldWritePeerSessions(), true},
+		"ShouldWriteSensor":                {c.ShouldWriteSensor(), true},
 	} {
 		if got[0] != got[1] {
 			t.Errorf("%s = %v, want %v", name, got[0], got[1])

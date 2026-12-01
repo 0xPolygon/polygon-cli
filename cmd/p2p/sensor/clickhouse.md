@@ -143,6 +143,16 @@ erDiagram
         String reason
     }
 
+    sensors {
+        LowCardinality sensor_id PK
+        String node_id PK "the sensor's own"
+        String url "its enode URL"
+        LowCardinality version "polycli version"
+        UInt64 network_id
+        DateTime64 started_at
+        DateTime64 seen_at "version column"
+    }
+
     blocks         ||--o| block_bodies : "hash (when a body is seen)"
     blocks         ||--o{ block_txs : "block_hash"
     block_txs      }o--|| transactions : "tx_hash"
@@ -151,6 +161,7 @@ erDiagram
     peers ||--o{ block_events : "node_id"
     peers ||--o{ tx_events : "node_id"
     peer_sessions ||--o{ peer_messages : "node_id + time"
+    sensors ||--o{ peers : "node_id (sensors peering with each other)"
 ```
 
 `blocks.parent_hash` points at another `blocks.hash`, forming the chain that reorg
@@ -169,6 +180,7 @@ at all) depending on the mermaid version.
 | `peers`                  | `MergeTree`                            | `(sensor_id, node_id, seen_at)`                      | 14d       |
 | `peer_messages`          | `MergeTree`                            | `(sensor_id, node_id, window_start, direction, msg)` | 14d       |
 | `peer_sessions`          | `MergeTree`                            | `(sensor_id, node_id, connected_at)`                 | 14d       |
+| `sensors`                | `ReplacingMergeTree(seen_at)`          | `(sensor_id, node_id)`                               | forever   |
 | `block_total_difficulty` | `ReplacingMergeTree(total_difficulty)` | `(hash)`                                             | forever   |
 | `block_events_first`     | `AggregatingMergeTree`                 | `(block_number, block_hash, sensor_id, source)`      | 14d       |
 | `tx_events_first`        | `AggregatingMergeTree`                 | `(tx_hash)`                                          | 14d       |
@@ -472,6 +484,7 @@ flowchart LR
 | `WritePeers`              | `peers`                                                                                         | Own ticker, not the 2s metrics tick                   |
 | `WritePeerMessages`       | `peer_messages`                                                                                 | `--peer-messages-interval` and on disconnect          |
 | `WritePeerSession`        | `peer_sessions`                                                                                 | On the p2p server's drop event                        |
+| `WriteSensor`             | `sensors`                                                                                       | At startup and on every peer snapshot                 |
 | `HasBlock`                | —                                                                                               | Reads `blocks` by hash, once per new header           |
 
 **A body is written only once it has been checked against its header.** The
@@ -609,11 +622,27 @@ traffic up to the last flush is in `peer_messages`.
 Sent counts are taken when the write is attempted. Both tables are off by default
 (`--write-peer-messages`, `--write-peer-sessions`).
 
+### The sensor's own identity
+
+Sensors peer with each other, so every sensor shows up in the others' `peers`,
+`peer_messages` and `peer_sessions` like any other node. With `--write-sensor`
+(off by default) each sensor writes its own node ID, enode URL, polycli version
+and network ID to `sensors`, at startup and again on every
+`--peer-snapshot-interval`, so other sensors' rows can be filtered out with
+`node_id NOT IN (SELECT node_id FROM sensors)`.
+
+The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it
+with `FINAL` for one row per identity with its latest `seen_at`, which doubles as
+when that sensor last ran. A row lost to a database outage is replaced by the
+next snapshot, and the URL follows the address NAT discovers after startup. It
+is kept forever, so a sensor whose key changes stays excluded from older data
+under its previous node ID.
+
 ### Write volume
 
 Batch sizes are per table (`chBlockBatch` and friends): 5,000 blocks, 5,000 bodies,
 20,000 block-txs, 50,000 block events, 20,000 transactions, 50,000 tx events,
-2,000 peers, 50,000 peer messages, 2,000 peer sessions — and `block_total_difficulty` reuses the 5,000 of bodies, its rows
+2,000 peers, 50,000 peer messages, 2,000 peer sessions, 100 sensor rows — and `block_total_difficulty` reuses the 5,000 of bodies, its rows
 being at most one per block, the same cardinality.
 
 `tx_events` is the volume driver, and only its `hash_announce` rows are: every peer

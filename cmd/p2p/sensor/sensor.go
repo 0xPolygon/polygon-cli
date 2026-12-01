@@ -28,6 +28,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 
+	"github.com/0xPolygon/polygon-cli/cmd/version"
 	"github.com/0xPolygon/polygon-cli/flag"
 	"github.com/0xPolygon/polygon-cli/p2p"
 	"github.com/0xPolygon/polygon-cli/p2p/database"
@@ -58,6 +59,7 @@ type (
 		ShouldWritePeerMessages          bool
 		PeerMessagesInterval             time.Duration
 		ShouldWritePeerSessions          bool
+		ShouldWriteSensor                bool
 		ShouldBroadcastTx                bool
 		ShouldBroadcastTxHashes          bool
 		ShouldBroadcastBlocks            bool
@@ -363,6 +365,19 @@ var SensorCmd = &cobra.Command{
 		if err = server.Start(); err != nil {
 			return err
 		}
+		startedAt := time.Now()
+		writeSensor := func() {
+			self := server.Self()
+			db.WriteSensor(ctx, database.SensorInfo{
+				NodeID:    self.ID().String(),
+				URL:       self.URLv4(),
+				Version:   version.Version,
+				NetworkID: inputSensorParams.NetworkID,
+				StartedAt: startedAt,
+				SeenAt:    time.Now(),
+			})
+		}
+		writeSensor()
 		// Buffered so a slow periodic write in the loop below doesn't stall the
 		// p2p server, which waits for every subscriber to take each event.
 		events := make(chan *ethp2p.PeerEvent, 256)
@@ -436,6 +451,7 @@ var SensorCmd = &cobra.Command{
 				writePeers(peers)
 			case <-peerSnapshotTicker.C:
 				db.WritePeers(ctx, server.Peers(), time.Now())
+				writeSensor()
 			case <-peerMessagesTick:
 				conns.FlushPeerMessages(ctx, time.Now())
 			case <-ctx.Done():
@@ -643,6 +659,7 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 			ShouldWritePeers:                 inputSensorParams.ShouldWritePeers,
 			ShouldWritePeerMessages:          inputSensorParams.ShouldWritePeerMessages,
 			ShouldWritePeerSessions:          inputSensorParams.ShouldWritePeerSessions,
+			ShouldWriteSensor:                inputSensorParams.ShouldWriteSensor,
 			FlushInterval:                    inputSensorParams.ClickHouseFlushInterval,
 		}), nil
 	case "json":
@@ -657,6 +674,7 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 			ShouldWritePeers:             inputSensorParams.ShouldWritePeers,
 			ShouldWritePeerMessages:      inputSensorParams.ShouldWritePeerMessages,
 			ShouldWritePeerSessions:      inputSensorParams.ShouldWritePeerSessions,
+			ShouldWriteSensor:            inputSensorParams.ShouldWriteSensor,
 		}), nil
 	case "none":
 		return database.NoDatabase(), nil
@@ -713,6 +731,10 @@ each write is one row per message type and direction a peer used`)
 	f.BoolVar(&inputSensorParams.ShouldWritePeerSessions, "write-peer-sessions", false,
 		`write a row per ended peer connection with its connect and disconnect times,
 the disconnect reason, and whether the sensor, the peer, or the network ended it`)
+	f.BoolVar(&inputSensorParams.ShouldWriteSensor, "write-sensor", false,
+		`write the sensor's own node ID, enode URL and version to the database at
+startup and every --peer-snapshot-interval, so its rows can be told apart from
+peers`)
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTx, "broadcast-txs", false, "broadcast full transactions to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTxHashes, "broadcast-tx-hashes", false, "broadcast transaction hashes to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastBlocks, "broadcast-blocks", false, "broadcast full blocks to peers")
