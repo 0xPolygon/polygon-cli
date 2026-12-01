@@ -82,8 +82,13 @@ type conn struct {
 	knownTxs    *ds.BloomSet
 	knownBlocks *ds.BoundedSet[common.Hash]
 
-	// messages tracks per-peer message counts for API visibility.
+	// messages counts this peer's messages for the API and, when traffic is
+	// written, for the database's traffic windows.
 	messages *PeerMessages
+
+	// statusDone is set once the status exchange succeeds. Only the protocol
+	// goroutine reads or writes it.
+	statusDone bool
 
 	// Broadcast queues for per-peer rate limiting. These decouple message
 	// reception from broadcasting to prevent flooding peers with immediate
@@ -137,7 +142,17 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 		Version: version,
 		Length:  protocolLengths[version],
 		Run: func(p *ethp2p.Peer, rw ethp2p.MsgReadWriter) error {
+			opts.Conns.running.Add(1)
+			defer opts.Conns.peerFinished()
+
 			peerURL := p.Node().URLv4()
+			connectedAt := time.Now()
+			// Count wire traffic and keep windows only when they will be written.
+			messages := NewPeerMessages()
+			if opts.Database.ShouldWritePeerMessages() {
+				messages = newRecordingPeerMessages(connectedAt)
+			}
+			rw = &connRW{MsgReadWriter: rw, messages: messages}
 			c := &conn{
 				sensorID:                   opts.SensorID,
 				node:                       p.Node(),
@@ -149,7 +164,7 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 				parents:                    ds.NewLRU[common.Hash, struct{}](opts.ParentsCache),
 				peer:                       p,
 				conns:                      opts.Conns,
-				connectedAt:                time.Now(),
+				connectedAt:                connectedAt,
 				peerURL:                    peerURL,
 				shouldBroadcastTx:          opts.ShouldBroadcastTx,
 				shouldBroadcastTxHashes:    opts.ShouldBroadcastTxHashes,
@@ -157,7 +172,7 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 				shouldBroadcastBlockHashes: opts.ShouldBroadcastBlockHashes,
 				knownTxs:                   ds.NewBloomSet(opts.Conns.knownTxsBloom),
 				knownBlocks:                ds.NewBoundedSet[common.Hash](opts.Conns.knownBlocksMax),
-				messages:                   NewPeerMessages(),
+				messages:                   messages,
 				txAnnounce:                 make(chan []common.Hash),
 				blockAnnounce:              make(chan NewBlockHashesPacket, maxQueuedBlockAnns),
 				closeCh:                    make(chan struct{}),
@@ -165,81 +180,94 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 				latestBlock:                &ds.Locked[latestBlock]{},
 			}
 
-			// Ensure cleanup happens on any exit path (including statusExchange failure)
+			// Ensure cleanup happens on any exit path (including statusExchange
+			// failure), and record the connection's last traffic window and its
+			// session once it has ended.
+			var err error
 			defer func() {
 				close(c.closeCh)
+				c.finish(opts.Context, err)
 				opts.Conns.Remove(c)
 			}()
 
-			// Start broadcast loops for per-peer queued broadcasting
-			if opts.ShouldBroadcastTxHashes {
-				go c.txAnnouncementLoop()
-			}
-			if opts.ShouldBroadcastBlockHashes {
-				go c.blockAnnouncementLoop()
-			}
-
-			if err := c.statusExchange(version, opts); err != nil {
-				return err
-			}
-
-			// Update logger with peer name now that status exchange is complete
-			c.logger = log.With().Str("peer", peerURL).Str("peer_name", c.peer.Fullname()).Logger()
-
-			// Send the connection object to the conns manager for RPC broadcasting
-			opts.Conns.Add(c)
-
-			ctx := opts.Context
-
-			// Handle all the of the messages here.
-			for {
-				msg, err := rw.ReadMsg()
-				if err != nil {
-					return err
-				}
-
-				switch msg.Code {
-				case eth.NewBlockHashesMsg:
-					err = c.handleNewBlockHashes(ctx, msg)
-				case eth.TransactionsMsg:
-					err = c.handleTransactions(ctx, msg)
-				case eth.GetBlockHeadersMsg:
-					err = c.handleGetBlockHeaders(msg)
-				case eth.BlockHeadersMsg:
-					err = c.handleBlockHeaders(ctx, msg)
-				case eth.GetBlockBodiesMsg:
-					err = c.handleGetBlockBodies(msg)
-				case eth.BlockBodiesMsg:
-					err = c.handleBlockBodies(ctx, msg)
-				case eth.NewBlockMsg:
-					err = c.handleNewBlock(ctx, msg)
-				case eth.NewPooledTransactionHashesMsg:
-					err = c.handleNewPooledTransactionHashes(ctx, version, msg)
-				case eth.GetPooledTransactionsMsg:
-					err = c.handleGetPooledTransactions(msg)
-				case eth.PooledTransactionsMsg:
-					err = c.handlePooledTransactions(ctx, msg)
-				case eth.GetReceiptsMsg:
-					err = c.handleGetReceipts(msg)
-				case eth.BlockRangeUpdateMsg:
-					err = c.handleBlockRangeUpdate(msg)
-				default:
-					c.logger.Trace().Interface("msg", msg).Send()
-				}
-
-				// All the handler functions are built in a way where returning an error
-				// should drop the connection. If the connection shouldn't be dropped,
-				// then return nil and log the error instead.
-				if err != nil {
-					c.logger.Error().Err(err).Send()
-					return err
-				}
-
-				if err = msg.Discard(); err != nil {
-					return err
-				}
-			}
+			err = c.serve(version, opts)
+			return err
 		},
+	}
+}
+
+// serve runs the status exchange and then handles the peer's messages until
+// the connection fails or a handler returns an error.
+func (c *conn) serve(version uint, opts EthProtocolOptions) error {
+	// Start broadcast loops for per-peer queued broadcasting
+	if opts.ShouldBroadcastTxHashes {
+		go c.txAnnouncementLoop()
+	}
+	if opts.ShouldBroadcastBlockHashes {
+		go c.blockAnnouncementLoop()
+	}
+
+	if err := c.statusExchange(version, opts); err != nil {
+		return err
+	}
+
+	c.statusDone = true
+
+	// Update logger with peer name now that status exchange is complete
+	c.logger = log.With().Str("peer", c.peerURL).Str("peer_name", c.peer.Fullname()).Logger()
+
+	// Send the connection object to the conns manager for RPC broadcasting
+	opts.Conns.Add(c)
+
+	ctx := opts.Context
+
+	// Handle all the of the messages here.
+	for {
+		msg, err := c.rw.ReadMsg()
+		if err != nil {
+			return err
+		}
+
+		switch msg.Code {
+		case eth.NewBlockHashesMsg:
+			err = c.handleNewBlockHashes(ctx, msg)
+		case eth.TransactionsMsg:
+			err = c.handleTransactions(ctx, msg)
+		case eth.GetBlockHeadersMsg:
+			err = c.handleGetBlockHeaders(msg)
+		case eth.BlockHeadersMsg:
+			err = c.handleBlockHeaders(ctx, msg)
+		case eth.GetBlockBodiesMsg:
+			err = c.handleGetBlockBodies(msg)
+		case eth.BlockBodiesMsg:
+			err = c.handleBlockBodies(ctx, msg)
+		case eth.NewBlockMsg:
+			err = c.handleNewBlock(ctx, msg)
+		case eth.NewPooledTransactionHashesMsg:
+			err = c.handleNewPooledTransactionHashes(ctx, version, msg)
+		case eth.GetPooledTransactionsMsg:
+			err = c.handleGetPooledTransactions(msg)
+		case eth.PooledTransactionsMsg:
+			err = c.handlePooledTransactions(ctx, msg)
+		case eth.GetReceiptsMsg:
+			err = c.handleGetReceipts(msg)
+		case eth.BlockRangeUpdateMsg:
+			err = c.handleBlockRangeUpdate(msg)
+		default:
+			c.logger.Trace().Interface("msg", msg).Send()
+		}
+
+		// All the handler functions are built in a way where returning an error
+		// should drop the connection. If the connection shouldn't be dropped,
+		// then return nil and log the error instead.
+		if err != nil {
+			c.logger.Error().Err(err).Send()
+			return err
+		}
+
+		if err = msg.Discard(); err != nil {
+			return err
+		}
 	}
 }
 
@@ -363,6 +391,7 @@ func (c *conn) readStatus68(packet *StatusPacket68) error {
 	if err := msg.Decode(&status); err != nil {
 		return err
 	}
+	c.countMsgReceived(status.Name(), 1)
 
 	if status.NetworkID != packet.NetworkID {
 		return fmt.Errorf("network ID mismatch: %d (!= %d)", status.NetworkID, packet.NetworkID)
@@ -396,6 +425,7 @@ func (c *conn) readStatus69(packet *BorStatusPacket69) error {
 	if err := msg.Decode(&status); err != nil {
 		return err
 	}
+	c.countMsgReceived(status.Name(), 1)
 
 	if status.NetworkID != packet.NetworkID {
 		return fmt.Errorf("network ID mismatch: %d (!= %d)", status.NetworkID, packet.NetworkID)

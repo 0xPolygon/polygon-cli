@@ -102,8 +102,12 @@ type Conns struct {
 	shouldBroadcastBlocks      bool
 	shouldBroadcastBlockHashes bool
 
-	// txBroadcastCh is a buffered channel for async transaction broadcast
+	// txBroadcastCh is a buffered channel for async transaction broadcast.
+	// closeMu and closed keep EnqueueTxBroadcast from sending on it once Close
+	// has closed it: the RPC server keeps serving while the sensor shuts down.
 	txBroadcastCh chan types.Transactions
+	closeMu       sync.RWMutex
+	closed        bool
 	// txBatchTimeout is the timeout for batching transactions before broadcast
 	txBatchTimeout time.Duration
 	// maxTxPacketSize is the target size in bytes for transaction broadcast packets
@@ -125,6 +129,21 @@ type Conns struct {
 
 	// metrics tracks broadcast-related Prometheus metrics
 	metrics *metrics
+
+	// ended holds sessions whose protocol has returned until the p2p server
+	// reports why the peer was dropped.
+	ended *endedSessions
+
+	// running counts eth protocol connections that haven't finished, including
+	// ones still in the status exchange (see WaitForPeers).
+	running atomic.Int64
+
+	// stoppingAt is when shutdown began, nil before (see BeginShutdown).
+	stoppingAt atomic.Pointer[time.Time]
+
+	// changed wakes WaitForPeers when a connection finishes or a held session
+	// gets its drop event.
+	changed chan struct{}
 }
 
 // setConnsDefaults sets default values for any unset options.
@@ -183,6 +202,8 @@ func NewConns(opts ConnsOptions) *Conns {
 		cacheOnlyValidated:         opts.CacheOnlyValidatedBlocks,
 		txValidator:                opts.TxValidator,
 		metrics:                    newMetrics(),
+		ended:                      newEndedSessions(),
+		changed:                    make(chan struct{}, 1),
 	}
 
 	for i := 0; i < opts.BroadcastWorkers; i++ {
@@ -479,11 +500,23 @@ func (c *Conns) pullTxBatch() (types.Transactions, []common.Hash) {
 
 // EnqueueTxBroadcast adds transactions to the broadcast channel for async sending.
 func (c *Conns) EnqueueTxBroadcast(txs types.Transactions) {
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+	if c.closed {
+		return
+	}
 	c.txBroadcastCh <- txs
 }
 
-// Close stops the broadcast worker.
+// Close stops the broadcast worker. Transactions enqueued afterwards are
+// dropped.
 func (c *Conns) Close() {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.closed {
+		return
+	}
+	c.closed = true
 	close(c.txBroadcastCh)
 }
 
@@ -793,7 +826,7 @@ func (c *Conns) UpdateHeadBlock(packet NewBlockPacket) bool {
 
 // GetPeerMessages returns a snapshot of message counts for a specific peer.
 // Returns nil if the peer is not found.
-func (c *Conns) GetPeerMessages(peerID string) *PeerMessages {
+func (c *Conns) GetPeerMessages(peerID string) *PeerMessageCounts {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 

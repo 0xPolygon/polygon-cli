@@ -28,6 +28,8 @@ type JSONDatabase struct {
 	shouldWriteTransactions      bool
 	shouldWriteTransactionEvents bool
 	shouldWritePeers             bool
+	shouldWritePeerMessages      bool
+	shouldWritePeerSessions      bool
 }
 
 // JSONDatabaseOptions is used when creating a NewJSONDatabase.
@@ -40,6 +42,8 @@ type JSONDatabaseOptions struct {
 	ShouldWriteTransactions      bool
 	ShouldWriteTransactionEvents bool
 	ShouldWritePeers             bool
+	ShouldWritePeerMessages      bool
+	ShouldWritePeerSessions      bool
 }
 
 // NewJSONDatabase creates a new JSONDatabase instance.
@@ -52,6 +56,8 @@ func NewJSONDatabase(opts JSONDatabaseOptions) Database {
 		shouldWriteTransactions:      opts.ShouldWriteTransactions,
 		shouldWriteTransactionEvents: opts.ShouldWriteTransactionEvents,
 		shouldWritePeers:             opts.ShouldWritePeers,
+		shouldWritePeerMessages:      opts.ShouldWritePeerMessages,
+		shouldWritePeerSessions:      opts.ShouldWritePeerSessions,
 	}
 }
 
@@ -127,6 +133,35 @@ type JSONPeer struct {
 	URL          string    `json:"url"`
 	Caps         []string  `json:"caps"`
 	TimeLastSeen time.Time `json:"time_last_seen"`
+}
+
+// JSONPeerMessages is one message type in one direction over a traffic window.
+type JSONPeerMessages struct {
+	Type        string    `json:"type"`
+	SensorID    string    `json:"sensor_id"`
+	NodeID      string    `json:"node_id"`
+	WindowStart time.Time `json:"window_start"`
+	WindowEnd   time.Time `json:"window_end"`
+	Direction   string    `json:"direction"`
+	Msg         string    `json:"msg"`
+	Messages    uint64    `json:"messages"`
+	Packets     uint64    `json:"packets"`
+	Bytes       uint64    `json:"bytes"`
+}
+
+// JSONPeerSession is an ended peer session.
+type JSONPeerSession struct {
+	Type           string    `json:"type"`
+	SensorID       string    `json:"sensor_id"`
+	NodeID         string    `json:"node_id"`
+	Name           string    `json:"name"`
+	URL            string    `json:"url"`
+	Inbound        bool      `json:"inbound"`
+	EthVersion     uint      `json:"eth_version"`
+	ConnectedAt    time.Time `json:"connected_at"`
+	DisconnectedAt time.Time `json:"disconnected_at"`
+	Initiator      string    `json:"initiator"`
+	Reason         string    `json:"reason"`
 }
 
 // Write safely outputs JSON to stdout.
@@ -365,6 +400,50 @@ func (j *JSONDatabase) WritePeers(ctx context.Context, peers []*p2p.Peer, tls ti
 	}
 }
 
+// WritePeerMessages writes one JSON record per message type in the window.
+func (j *JSONDatabase) WritePeerMessages(ctx context.Context, peer *enode.Node, window PeerMessageWindow) {
+	if !j.ShouldWritePeerMessages() {
+		return
+	}
+
+	nodeID := peer.ID().String()
+	for key, counts := range window.Counts {
+		j.Write(JSONPeerMessages{
+			Type:        "peer_messages",
+			SensorID:    j.sensorID,
+			NodeID:      nodeID,
+			WindowStart: window.Start,
+			WindowEnd:   window.End,
+			Direction:   key.Direction,
+			Msg:         key.Name,
+			Messages:    counts.Messages,
+			Packets:     counts.Packets,
+			Bytes:       counts.Bytes,
+		})
+	}
+}
+
+// WritePeerSession writes an ended peer session as JSON.
+func (j *JSONDatabase) WritePeerSession(ctx context.Context, session PeerSession) {
+	if !j.ShouldWritePeerSessions() {
+		return
+	}
+
+	j.Write(JSONPeerSession{
+		Type:           "peer_session",
+		SensorID:       j.sensorID,
+		NodeID:         session.NodeID,
+		Name:           session.Name,
+		URL:            session.URL,
+		Inbound:        session.Inbound,
+		EthVersion:     session.EthVersion,
+		ConnectedAt:    session.ConnectedAt,
+		DisconnectedAt: session.DisconnectedAt,
+		Initiator:      session.Initiator,
+		Reason:         session.Reason,
+	})
+}
+
 // HasBlock always returns true to avoid unnecessary parent block fetching for JSON output.
 func (j *JSONDatabase) HasBlock(ctx context.Context, hash common.Hash) bool {
 	return false
@@ -408,6 +487,16 @@ func (j *JSONDatabase) ShouldWriteTransactionEvents() bool {
 // ShouldWritePeers returns the configured value.
 func (j *JSONDatabase) ShouldWritePeers() bool {
 	return j.shouldWritePeers
+}
+
+// ShouldWritePeerMessages returns the configured value.
+func (j *JSONDatabase) ShouldWritePeerMessages() bool {
+	return j.shouldWritePeerMessages
+}
+
+// ShouldWritePeerSessions returns the configured value.
+func (j *JSONDatabase) ShouldWritePeerSessions() bool {
+	return j.shouldWritePeerSessions
 }
 
 // NodeList returns an empty list as JSON database doesn't store nodes.

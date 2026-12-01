@@ -50,6 +50,11 @@ const (
 	chTxBatch          = 20000
 	chTxEventBatch     = 50000
 	chPeerBatch        = 2000
+	// A flush writes about 8 rows per connected peer (one per message type and
+	// direction seen in the window), so one batch holds several flushes of a
+	// sensor at its default peer limit.
+	chPeerMessageBatch = 50000
+	chPeerSessionBatch = 2000
 	// How often to restate that the backend is unreachable.
 	chUnavailableWarnInterval = 1 * time.Minute
 	// chHasBlockTimeout bounds the HasBlock point lookup. It runs synchronously in
@@ -95,6 +100,8 @@ type ClickHouse struct {
 	shouldWriteTransactionEvents     bool
 	shouldWriteFirstTransactionEvent bool
 	shouldWritePeers                 bool
+	shouldWritePeerMessages          bool
+	shouldWritePeerSessions          bool
 	flushInterval                    time.Duration
 
 	// pendingBlocks holds hashes of recently enqueued block rows. A row sits in its
@@ -112,6 +119,8 @@ type ClickHouse struct {
 	txs         *rowBatcher[chTx]
 	txEvt       *rowBatcher[chTxEvent]
 	peers       *rowBatcher[chPeerSnapshot]
+	peerMsgs    *rowBatcher[chPeerMessages]
+	sessions    *rowBatcher[PeerSession]
 
 	// discarded approximates the rows dropped because the backend was never
 	// reachable, so the periodic warning can say roughly how much has been lost. It
@@ -144,6 +153,8 @@ type ClickHouseOptions struct {
 	ShouldWriteTransactionEvents     bool
 	ShouldWriteFirstTransactionEvent bool
 	ShouldWritePeers                 bool
+	ShouldWritePeerMessages          bool
+	ShouldWritePeerSessions          bool
 	// FlushInterval is how often batchers flush a partial batch. Zero means
 	// DefaultClickHouseFlushInterval.
 	FlushInterval time.Duration
@@ -165,6 +176,8 @@ func NewClickHouse(ctx context.Context, opts ClickHouseOptions) Database {
 		shouldWriteTransactionEvents:     opts.ShouldWriteTransactionEvents,
 		shouldWriteFirstTransactionEvent: opts.ShouldWriteFirstTransactionEvent,
 		shouldWritePeers:                 opts.ShouldWritePeers,
+		shouldWritePeerMessages:          opts.ShouldWritePeerMessages,
+		shouldWritePeerSessions:          opts.ShouldWritePeerSessions,
 		flushInterval:                    opts.FlushInterval,
 	}
 	if c.flushInterval <= 0 {
@@ -326,6 +339,25 @@ func (c *ClickHouse) startBatchers(ctx context.Context) {
 		func(b driver.Batch, r chPeerSnapshot) error {
 			return b.Append(c.sensorID, r.nodeID, r.name, r.url, r.caps, r.seenAt)
 		})
+	// The peer traffic batchers are off by default and their buffers are large,
+	// so they are only created when their writes are on; the Write methods return
+	// before touching them otherwise.
+	if c.shouldWritePeerMessages {
+		c.peerMsgs = newInsertBatcher(ctx, c, "peer_messages", chPeerMessageBatch,
+			"INSERT INTO peer_messages (sensor_id, node_id, window_start, window_end, direction, msg, messages, packets, bytes)",
+			func(b driver.Batch, r chPeerMessages) error {
+				return b.Append(c.sensorID, r.nodeID, r.start, r.end, r.key.Direction, r.key.Name,
+					r.counts.Messages, r.counts.Packets, r.counts.Bytes)
+			})
+	}
+	if c.shouldWritePeerSessions {
+		c.sessions = newInsertBatcher(ctx, c, "peer_sessions", chPeerSessionBatch,
+			"INSERT INTO peer_sessions (sensor_id, node_id, name, url, inbound, eth_version, connected_at, disconnected_at, initiator, reason)",
+			func(b driver.Batch, r PeerSession) error {
+				return b.Append(c.sensorID, r.NodeID, r.Name, r.URL, r.Inbound, uint8(r.EthVersion),
+					r.ConnectedAt, r.DisconnectedAt, r.Initiator, r.Reason)
+			})
+	}
 }
 
 // newInsertBatcher wraps newRowBatcher with the common flush behaviour: prepare
@@ -462,6 +494,15 @@ type chPeerSnapshot struct {
 	url    string
 	caps   []string
 	seenAt time.Time
+}
+
+// chPeerMessages is one (direction, msg) row of a peer's traffic window.
+type chPeerMessages struct {
+	nodeID string
+	start  time.Time
+	end    time.Time
+	key    PeerMessageKey
+	counts MessageCounts
 }
 
 // --- Database interface ----------------------------------------------------
@@ -762,6 +803,41 @@ func (c *ClickHouse) WritePeers(ctx context.Context, peers []*p2p.Peer, tls time
 	}
 }
 
+// WritePeerMessages enqueues one row per message type in the window. A window
+// with no traffic writes nothing; peer_sessions records when a peer was
+// connected, so silence is a session with no message rows.
+func (c *ClickHouse) WritePeerMessages(ctx context.Context, peer *enode.Node, window PeerMessageWindow) {
+	if !c.shouldWritePeerMessages {
+		return
+	}
+	if c.conn == nil {
+		c.discarded.Add(uint64(len(window.Counts)))
+		return
+	}
+	nodeID := peer.ID().String()
+	for key, counts := range window.Counts {
+		c.peerMsgs.add(chPeerMessages{
+			nodeID: nodeID,
+			start:  window.Start,
+			end:    window.End,
+			key:    key,
+			counts: counts,
+		})
+	}
+}
+
+// WritePeerSession enqueues an ended peer session.
+func (c *ClickHouse) WritePeerSession(ctx context.Context, session PeerSession) {
+	if !c.shouldWritePeerSessions {
+		return
+	}
+	if c.conn == nil {
+		c.discarded.Add(1)
+		return
+	}
+	c.sessions.add(session)
+}
+
 // startUnavailableWarning re-logs while the sensor has no connection at all, so the
 // failure keeps showing up in logs and alerting instead of scrolling past once at
 // startup. It does not reconnect, and now only runs for DSN/config failures -- an
@@ -884,7 +960,9 @@ func (c *ClickHouse) ShouldWriteTransactionEvents() bool { return c.shouldWriteT
 func (c *ClickHouse) ShouldWriteFirstTransactionEvent() bool {
 	return c.shouldWriteFirstTransactionEvent
 }
-func (c *ClickHouse) ShouldWritePeers() bool { return c.shouldWritePeers }
+func (c *ClickHouse) ShouldWritePeers() bool        { return c.shouldWritePeers }
+func (c *ClickHouse) ShouldWritePeerMessages() bool { return c.shouldWritePeerMessages }
+func (c *ClickHouse) ShouldWritePeerSessions() bool { return c.shouldWritePeerSessions }
 
 // --- helpers ---------------------------------------------------------------
 
