@@ -625,16 +625,21 @@ Sent counts are taken when the write is attempted. Both tables are off by defaul
 ### The sensor's own identity
 
 Sensors peer with each other, so every sensor shows up in the others' `peers`,
-`peer_messages` and `peer_sessions` like any other node. With `--write-sensor`
-(off by default) each sensor writes its own node ID, enode URL, polycli version
-and network ID to `sensors`, at startup and again on every
-`--peer-snapshot-interval`, so other sensors' rows can be filtered out with
-`node_id NOT IN (SELECT node_id FROM sensors)`.
+`peer_messages` and `peer_sessions` like any other node. A sensor that
+rebroadcasts blocks or transaction hashes is also a source in the others'
+`block_events` and `tx_events`, so a sensor relaying to another can set its
+first-seen time; the first-seen rollups keep no `node_id` and cannot be filtered
+afterwards. With `--write-sensor` (off by default) each sensor writes its own
+node ID, enode URL, polycli version and network ID to `sensors` at startup, on
+every `--peer-snapshot-interval` and when it shuts down, so other sensors' rows
+can be filtered out with `node_id NOT IN (SELECT node_id FROM sensors)`.
 
 The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it
 with `FINAL` for one row per identity with its latest `seen_at`, which doubles as
 when that sensor last ran. A row lost to a database outage is replaced by the
-next snapshot, and the URL follows the address NAT discovers after startup. It
+next snapshot, and the URL follows the address NAT discovers after startup: the
+startup row can still hold a local address, so read the URL with `FINAL` or
+`argMax(url, seen_at)`, not `any`. It
 is kept forever, so a sensor whose key changes stays excluded from older data
 under its previous node ID.
 

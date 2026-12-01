@@ -367,6 +367,9 @@ var SensorCmd = &cobra.Command{
 		}
 		startedAt := time.Now()
 		writeSensor := func() {
+			if !db.ShouldWriteSensor() {
+				return
+			}
 			self := server.Self()
 			db.WriteSensor(ctx, database.SensorInfo{
 				NodeID:    self.ID().String(),
@@ -401,6 +404,9 @@ var SensorCmd = &cobra.Command{
 			defer stopSignals()
 			sctx, cancel := context.WithTimeout(sctx, peerShutdownTimeout)
 			defer cancel()
+			// Last, so seen_at is when the sensor stopped rather than its last
+			// snapshot.
+			defer writeSensor()
 
 			conns.Close()
 			if !db.ShouldWritePeerMessages() && !db.ShouldWritePeerSessions() {
@@ -733,8 +739,8 @@ each write is one row per message type and direction a peer used`)
 the disconnect reason, and whether the sensor, the peer, or the network ended it`)
 	f.BoolVar(&inputSensorParams.ShouldWriteSensor, "write-sensor", false,
 		`write the sensor's own node ID, enode URL and version to the database at
-startup and every --peer-snapshot-interval, so its rows can be told apart from
-peers`)
+startup, every --peer-snapshot-interval and on shutdown, so its rows can be told
+apart from peers`)
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTx, "broadcast-txs", false, "broadcast full transactions to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTxHashes, "broadcast-tx-hashes", false, "broadcast transaction hashes to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastBlocks, "broadcast-blocks", false, "broadcast full blocks to peers")

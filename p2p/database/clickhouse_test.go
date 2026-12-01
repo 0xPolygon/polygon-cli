@@ -1012,16 +1012,12 @@ func TestClickHousePeerMessagesAndSessions(t *testing.T) {
 	}
 }
 
-// TestClickHouseSensor writes the sensor's identity twice, as a restart would,
-// and reads back one row per node ID with the later seen_at.
+// TestClickHouseSensor writes the sensor's identity from two runs, as a
+// restart would, each in its own insert and so its own part, and reads back
+// one row per node ID with the later seen_at.
 func TestClickHouseSensor(t *testing.T) {
 	dsn := clickHouseDSN(t)
 	ctx := context.Background()
-	db := NewClickHouse(ctx, ClickHouseOptions{
-		DSN:               dsn,
-		SensorID:          "test-sensor-self",
-		ShouldWriteSensor: true,
-	})
 
 	self := testPeer(t)
 	started := time.Now().UTC().Truncate(time.Millisecond)
@@ -1033,11 +1029,17 @@ func TestClickHouseSensor(t *testing.T) {
 		StartedAt: started,
 		SeenAt:    started,
 	}
-	db.WriteSensor(ctx, info)
-	info.SeenAt = started.Add(30 * time.Second)
-	db.WriteSensor(ctx, info)
-	if err := db.Close(); err != nil {
-		t.Fatalf("close db: %v", err)
+	for _, seenAt := range []time.Time{started, started.Add(30 * time.Second)} {
+		db := NewClickHouse(ctx, ClickHouseOptions{
+			DSN:               dsn,
+			SensorID:          "test-sensor-self",
+			ShouldWriteSensor: true,
+		})
+		info.SeenAt = seenAt
+		db.WriteSensor(ctx, info)
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
 	}
 
 	conn := verifyConn(t, dsn)
