@@ -28,6 +28,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 
+	"github.com/0xPolygon/polygon-cli/cmd/version"
 	"github.com/0xPolygon/polygon-cli/flag"
 	"github.com/0xPolygon/polygon-cli/p2p"
 	"github.com/0xPolygon/polygon-cli/p2p/database"
@@ -58,6 +59,7 @@ type (
 		ShouldWritePeerMessages          bool
 		PeerMessagesInterval             time.Duration
 		ShouldWritePeerSessions          bool
+		ShouldWriteSensor                bool
 		ShouldBroadcastTx                bool
 		ShouldBroadcastTxHashes          bool
 		ShouldBroadcastBlocks            bool
@@ -363,6 +365,25 @@ var SensorCmd = &cobra.Command{
 		if err = server.Start(); err != nil {
 			return err
 		}
+		sensor := database.SensorInfo{
+			NodeID:    server.Self().ID().String(),
+			Version:   version.Version,
+			NetworkID: inputSensorParams.NetworkID,
+			StartedAt: time.Now(),
+		}
+		// The URL is only refreshed while the server runs: once it has stopped,
+		// NAT is torn down and its local record is no longer the sensor's address.
+		writeSensor := func(ctx context.Context, running bool) {
+			if !db.ShouldWriteSensor() {
+				return
+			}
+			if running {
+				sensor.URL = server.Self().URLv4()
+			}
+			sensor.SeenAt = time.Now()
+			db.WriteSensor(ctx, sensor)
+		}
+		writeSensor(ctx, true)
 		// Buffered so a slow periodic write in the loop below doesn't stall the
 		// p2p server, which waits for every subscriber to take each event.
 		events := make(chan *ethp2p.PeerEvent, 256)
@@ -386,6 +407,9 @@ var SensorCmd = &cobra.Command{
 			defer stopSignals()
 			sctx, cancel := context.WithTimeout(sctx, peerShutdownTimeout)
 			defer cancel()
+			// Last, so seen_at is when the sensor stopped rather than its last
+			// snapshot. sctx may have run out by then; the row only needs enqueuing.
+			defer writeSensor(context.WithoutCancel(ctx), false)
 
 			conns.Close()
 			if !db.ShouldWritePeerMessages() && !db.ShouldWritePeerSessions() {
@@ -436,6 +460,7 @@ var SensorCmd = &cobra.Command{
 				writePeers(peers)
 			case <-peerSnapshotTicker.C:
 				db.WritePeers(ctx, server.Peers(), time.Now())
+				writeSensor(ctx, true)
 			case <-peerMessagesTick:
 				conns.FlushPeerMessages(ctx, time.Now())
 			case <-ctx.Done():
@@ -643,6 +668,7 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 			ShouldWritePeers:                 inputSensorParams.ShouldWritePeers,
 			ShouldWritePeerMessages:          inputSensorParams.ShouldWritePeerMessages,
 			ShouldWritePeerSessions:          inputSensorParams.ShouldWritePeerSessions,
+			ShouldWriteSensor:                inputSensorParams.ShouldWriteSensor,
 			FlushInterval:                    inputSensorParams.ClickHouseFlushInterval,
 		}), nil
 	case "json":
@@ -657,6 +683,7 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 			ShouldWritePeers:             inputSensorParams.ShouldWritePeers,
 			ShouldWritePeerMessages:      inputSensorParams.ShouldWritePeerMessages,
 			ShouldWritePeerSessions:      inputSensorParams.ShouldWritePeerSessions,
+			ShouldWriteSensor:            inputSensorParams.ShouldWriteSensor,
 		}), nil
 	case "none":
 		return database.NoDatabase(), nil
@@ -713,6 +740,10 @@ each write is one row per message type and direction a peer used`)
 	f.BoolVar(&inputSensorParams.ShouldWritePeerSessions, "write-peer-sessions", false,
 		`write a row per ended peer connection with its connect and disconnect times,
 the disconnect reason, and whether the sensor, the peer, or the network ended it`)
+	f.BoolVar(&inputSensorParams.ShouldWriteSensor, "write-sensor", false,
+		`write sensor's own node ID, enode URL, version and network ID to database at
+startup, every --peer-snapshot-interval and on shutdown, so other sensors can
+tell its rows apart from peers`)
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTx, "broadcast-txs", false, "broadcast full transactions to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTxHashes, "broadcast-tx-hashes", false, "broadcast transaction hashes to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastBlocks, "broadcast-blocks", false, "broadcast full blocks to peers")

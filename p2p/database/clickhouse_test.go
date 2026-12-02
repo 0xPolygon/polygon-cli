@@ -1011,3 +1011,60 @@ func TestClickHousePeerMessagesAndSessions(t *testing.T) {
 		t.Fatalf("sessions = %d, want 2: the retried batch was not dropped", sessions)
 	}
 }
+
+// TestClickHouseSensor writes the sensor's identity from two runs, as a
+// restart would, each in its own insert and so its own part, and reads back
+// one row per node ID with the later run's seen_at, URL and start.
+func TestClickHouseSensor(t *testing.T) {
+	dsn := clickHouseDSN(t)
+	ctx := context.Background()
+
+	self := testPeer(t)
+	started := time.Now().UTC().Truncate(time.Millisecond)
+	info := SensorInfo{
+		NodeID:    self.ID().String(),
+		URL:       self.URLv4(),
+		Version:   "v0.0.0-test",
+		NetworkID: 137,
+		StartedAt: started,
+		SeenAt:    started,
+	}
+	for i, url := range []string{"enode://local@127.0.0.1:30303", self.URLv4()} {
+		db := NewClickHouse(ctx, ClickHouseOptions{
+			DSN:               dsn,
+			SensorID:          "test-sensor-self",
+			ShouldWriteSensor: true,
+		})
+		info.URL = url
+		info.StartedAt = started.Add(time.Duration(i) * time.Minute)
+		info.SeenAt = info.StartedAt.Add(30 * time.Second)
+		db.WriteSensor(ctx, info)
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+	}
+
+	conn := verifyConn(t, dsn)
+	t.Cleanup(func() {
+		q := "ALTER TABLE sensors DELETE WHERE sensor_id = 'test-sensor-self' SETTINGS mutations_sync = 1"
+		if err := conn.Exec(context.Background(), q); err != nil {
+			t.Logf("cleanup: %v", err)
+		}
+	})
+
+	var rows uint64
+	var url, version string
+	var networkID uint64
+	var startedAt, seenAt time.Time
+	if err := conn.QueryRow(ctx, `
+		SELECT count(), any(url), any(version), any(network_id), any(started_at), any(seen_at)
+		FROM sensors FINAL
+		WHERE sensor_id = 'test-sensor-self' AND node_id = ?`, info.NodeID,
+	).Scan(&rows, &url, &version, &networkID, &startedAt, &seenAt); err != nil {
+		t.Fatalf("query sensors: %v", err)
+	}
+	if rows != 1 || url != self.URLv4() || version != "v0.0.0-test" || networkID != 137 ||
+		!startedAt.Equal(info.StartedAt) || !seenAt.Equal(info.SeenAt) {
+		t.Fatalf("sensors = %d rows, %s %s %d %v %v", rows, url, version, networkID, startedAt, seenAt)
+	}
+}

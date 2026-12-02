@@ -55,6 +55,8 @@ const (
 	// sensor at its default peer limit.
 	chPeerMessageBatch = 50000
 	chPeerSessionBatch = 2000
+	// One row per peer snapshot, so a batch is never close to full.
+	chSensorBatch = 100
 	// How often to restate that the backend is unreachable.
 	chUnavailableWarnInterval = 1 * time.Minute
 	// chHasBlockTimeout bounds the HasBlock point lookup. It runs synchronously in
@@ -102,6 +104,7 @@ type ClickHouse struct {
 	shouldWritePeers                 bool
 	shouldWritePeerMessages          bool
 	shouldWritePeerSessions          bool
+	shouldWriteSensor                bool
 	flushInterval                    time.Duration
 
 	// pendingBlocks holds hashes of recently enqueued block rows. A row sits in its
@@ -121,6 +124,7 @@ type ClickHouse struct {
 	peers       *rowBatcher[chPeerSnapshot]
 	peerMsgs    *rowBatcher[chPeerMessages]
 	sessions    *rowBatcher[PeerSession]
+	sensor      *rowBatcher[SensorInfo]
 
 	// discarded approximates the rows dropped because the backend was never
 	// reachable, so the periodic warning can say roughly how much has been lost. It
@@ -155,6 +159,7 @@ type ClickHouseOptions struct {
 	ShouldWritePeers                 bool
 	ShouldWritePeerMessages          bool
 	ShouldWritePeerSessions          bool
+	ShouldWriteSensor                bool
 	// FlushInterval is how often batchers flush a partial batch. Zero means
 	// DefaultClickHouseFlushInterval.
 	FlushInterval time.Duration
@@ -178,6 +183,7 @@ func NewClickHouse(ctx context.Context, opts ClickHouseOptions) Database {
 		shouldWritePeers:                 opts.ShouldWritePeers,
 		shouldWritePeerMessages:          opts.ShouldWritePeerMessages,
 		shouldWritePeerSessions:          opts.ShouldWritePeerSessions,
+		shouldWriteSensor:                opts.ShouldWriteSensor,
 		flushInterval:                    opts.FlushInterval,
 	}
 	if c.flushInterval <= 0 {
@@ -356,6 +362,13 @@ func (c *ClickHouse) startBatchers(ctx context.Context) {
 			func(b driver.Batch, r PeerSession) error {
 				return b.Append(c.sensorID, r.NodeID, r.Name, r.URL, r.Inbound, uint8(r.EthVersion),
 					r.ConnectedAt, r.DisconnectedAt, r.Initiator, r.Reason)
+			})
+	}
+	if c.shouldWriteSensor {
+		c.sensor = newInsertBatcher(ctx, c, "sensors", chSensorBatch,
+			"INSERT INTO sensors (sensor_id, node_id, url, version, network_id, started_at, seen_at)",
+			func(b driver.Batch, r SensorInfo) error {
+				return b.Append(c.sensorID, r.NodeID, r.URL, r.Version, r.NetworkID, r.StartedAt, r.SeenAt)
 			})
 	}
 }
@@ -838,6 +851,20 @@ func (c *ClickHouse) WritePeerSession(ctx context.Context, session PeerSession) 
 	c.sessions.add(session)
 }
 
+// WriteSensor enqueues a row with the sensor's own identity. Every call writes
+// one, so a row lost to an outage is replaced by the next peer snapshot or the
+// shutdown write.
+func (c *ClickHouse) WriteSensor(ctx context.Context, sensor SensorInfo) {
+	if !c.shouldWriteSensor {
+		return
+	}
+	if c.conn == nil {
+		c.discarded.Add(1)
+		return
+	}
+	c.sensor.add(sensor)
+}
+
 // startUnavailableWarning re-logs while the sensor has no connection at all, so the
 // failure keeps showing up in logs and alerting instead of scrolling past once at
 // startup. It does not reconnect, and now only runs for DSN/config failures -- an
@@ -963,6 +990,7 @@ func (c *ClickHouse) ShouldWriteFirstTransactionEvent() bool {
 func (c *ClickHouse) ShouldWritePeers() bool        { return c.shouldWritePeers }
 func (c *ClickHouse) ShouldWritePeerMessages() bool { return c.shouldWritePeerMessages }
 func (c *ClickHouse) ShouldWritePeerSessions() bool { return c.shouldWritePeerSessions }
+func (c *ClickHouse) ShouldWriteSensor() bool       { return c.shouldWriteSensor }
 
 // --- helpers ---------------------------------------------------------------
 

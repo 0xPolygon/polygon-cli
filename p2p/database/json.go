@@ -30,6 +30,7 @@ type JSONDatabase struct {
 	shouldWritePeers             bool
 	shouldWritePeerMessages      bool
 	shouldWritePeerSessions      bool
+	shouldWriteSensor            bool
 }
 
 // JSONDatabaseOptions is used when creating a NewJSONDatabase.
@@ -44,6 +45,7 @@ type JSONDatabaseOptions struct {
 	ShouldWritePeers             bool
 	ShouldWritePeerMessages      bool
 	ShouldWritePeerSessions      bool
+	ShouldWriteSensor            bool
 }
 
 // NewJSONDatabase creates a new JSONDatabase instance.
@@ -58,6 +60,7 @@ func NewJSONDatabase(opts JSONDatabaseOptions) Database {
 		shouldWritePeers:             opts.ShouldWritePeers,
 		shouldWritePeerMessages:      opts.ShouldWritePeerMessages,
 		shouldWritePeerSessions:      opts.ShouldWritePeerSessions,
+		shouldWriteSensor:            opts.ShouldWriteSensor,
 	}
 }
 
@@ -162,6 +165,18 @@ type JSONPeerSession struct {
 	DisconnectedAt time.Time `json:"disconnected_at"`
 	Initiator      string    `json:"initiator"`
 	Reason         string    `json:"reason"`
+}
+
+// JSONSensor is the sensor's own identity.
+type JSONSensor struct {
+	Type      string    `json:"type"`
+	SensorID  string    `json:"sensor_id"`
+	NodeID    string    `json:"node_id"`
+	URL       string    `json:"url"`
+	Version   string    `json:"version"`
+	NetworkID uint64    `json:"network_id"`
+	StartedAt time.Time `json:"started_at"`
+	SeenAt    time.Time `json:"seen_at"`
 }
 
 // Write safely outputs JSON to stdout.
@@ -444,6 +459,24 @@ func (j *JSONDatabase) WritePeerSession(ctx context.Context, session PeerSession
 	})
 }
 
+// WriteSensor writes the sensor's own identity as JSON.
+func (j *JSONDatabase) WriteSensor(ctx context.Context, sensor SensorInfo) {
+	if !j.ShouldWriteSensor() {
+		return
+	}
+
+	j.Write(JSONSensor{
+		Type:      "sensor",
+		SensorID:  j.sensorID,
+		NodeID:    sensor.NodeID,
+		URL:       sensor.URL,
+		Version:   sensor.Version,
+		NetworkID: sensor.NetworkID,
+		StartedAt: sensor.StartedAt,
+		SeenAt:    sensor.SeenAt,
+	})
+}
+
 // HasBlock always returns true to avoid unnecessary parent block fetching for JSON output.
 func (j *JSONDatabase) HasBlock(ctx context.Context, hash common.Hash) bool {
 	return false
@@ -497,6 +530,11 @@ func (j *JSONDatabase) ShouldWritePeerMessages() bool {
 // ShouldWritePeerSessions returns the configured value.
 func (j *JSONDatabase) ShouldWritePeerSessions() bool {
 	return j.shouldWritePeerSessions
+}
+
+// ShouldWriteSensor returns the configured value.
+func (j *JSONDatabase) ShouldWriteSensor() bool {
+	return j.shouldWriteSensor
 }
 
 // NodeList returns an empty list as JSON database doesn't store nodes.
