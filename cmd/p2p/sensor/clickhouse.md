@@ -371,9 +371,10 @@ backfill a missing parent. It checks the hashes of recently enqueued block rows
 before querying, so a parent still waiting in its batch is not fetched again.
 
 Every write enqueues onto a per-table `rowBatcher` that flushes every
-`--clickhouse-flush-interval` (default 5s) or at a size threshold, making up to 3 attempts at a failed batch. `add` is **non-blocking with
-drop-on-full**, so a slow or unreachable database can never stall the sensor's hot
-path — it drops rows and logs the count instead.
+`--clickhouse-flush-interval` (default 5s) or at a size threshold, trying each
+batch up to 3 times in total. `add` is **non-blocking with drop-on-full**, so a
+slow or unreachable database can never stall the sensor's hot path — it drops rows
+and logs the count instead.
 
 ```mermaid
 flowchart LR
@@ -632,15 +633,16 @@ first-seen time; the first-seen rollups keep no `node_id` and cannot be filtered
 afterwards. With `--write-sensor` (off by default) each sensor writes its own
 node ID, enode URL, polycli version and network ID to `sensors` at startup, on
 every `--peer-snapshot-interval` and when it shuts down, so other sensors' rows
-can be filtered out by node ID. With a single network database that is:
+can be filtered out by node ID:
 
 ```sql
 node_id NOT IN (SELECT node_id FROM sensors)
 ```
 
-Sensors on different networks can reach each other too, and since each network
-has its own database, the filter has to read every network's `sensors` table,
-not just its own:
+Sensors of other networks connect too, but fail the status exchange, so they
+only appear in `peers` snapshots taken during it, and in `peers_current` built
+from them. Each network's database lists only its own sensors, so for those
+tables the filter has to read every network's `sensors` table:
 
 ```sql
 node_id NOT IN (SELECT node_id FROM <network_a>.sensors
@@ -657,18 +659,20 @@ sensor whose key changed has a row per node ID. The `NOT IN` filters above only
 need the set of node IDs, so they need no `FINAL`.
 
 On SIGINT or SIGTERM the sensor queues a shutdown row as soon as shutdown
-finishes, within the 5s shutdown budget above, and sends it when the database
-closes; with a healthy ClickHouse that lands within a container stop's grace
-period. If inserts are failing, the final flush makes up to 3 attempts, each
-capped at 30s, after any flush already retrying. With ClickHouse unreachable each
-attempt fails within the 5s dial timeout, so that takes seconds; a server that
-accepts connections but hangs can hold it for minutes. A grace period that ends
-first loses the shutdown row, and a second interrupt does not cut the final flush
-short: only SIGKILL stops it. SIGKILL, an OOM kill or a panic outside the main
-goroutine writes no shutdown row at all, and also loses rows still waiting in the
-batcher (flushed every `--clickhouse-flush-interval`); a panic in the main
-goroutine still runs the shutdown. In those cases `seen_at` can be more than one
-`--peer-snapshot-interval` before the sensor stopped.
+finishes, within the 5s shutdown budget above. It goes out in the next periodic
+flush, or at the latest when the database closes; with a healthy ClickHouse that
+lands within a container stop's grace period. If inserts are failing, the flush
+makes up to 3 attempts, each capped at 30s, after any flush already retrying. An
+attempt that has to open a new connection to an unreachable ClickHouse fails
+within the 5s dial timeout, so that takes seconds; a stale pooled connection, or a
+server that accepts connections but hangs, can hold each attempt for the full 30s,
+so it can take minutes. A grace period that ends first loses the shutdown row, and
+a second interrupt does not cut the final flush short: only SIGKILL stops it.
+SIGKILL, an OOM kill or a panic outside the main goroutine writes no shutdown row
+at all, and also loses rows still waiting in the batcher (flushed every
+`--clickhouse-flush-interval`); a panic in the main goroutine still runs the
+shutdown. In those cases `seen_at` can be more than one `--peer-snapshot-interval`
+before the sensor stopped.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
 follows the address NAT discovers after startup, so the startup row can hold a
