@@ -43,7 +43,7 @@ const (
 	// is immediate and takes the next pooled (or a new) connection, so it can
 	// recover from a stale connection or a transient error, though several
 	// stale pooled connections can use up every attempt. Each attempt can take
-	// up to chFlushTimeout, so a hung server can hold a flush for minutes.
+	// up to chFlushTimeout, so one flush can take up to 90s.
 	chMaxFlushAttempts = 3
 	chBlockBatch       = 5000
 	chBlockBodyBatch   = 5000
