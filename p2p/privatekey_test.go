@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"encoding/hex"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -69,6 +70,7 @@ func TestParsePrivateKeyToleratesPrefixAndWhitespace(t *testing.T) {
 		"0X prefix":          "0X" + hexKey,
 		"trailing newlines":  hexKey + "\n\n\n",
 		"surrounding spaces": "  " + hexKey + " \n",
+		"byte-order mark":    "\ufeff" + hexKey + "\n",
 	}
 	for name, content := range cases {
 		t.Run("file "+name, func(t *testing.T) {
@@ -303,5 +305,15 @@ func TestParsePrivateKeyRejectsNonRegularFile(t *testing.T) {
 	_, err := ParsePrivateKey(dir, "")
 	if err == nil || !strings.Contains(err.Error(), "is a directory") {
 		t.Fatalf("expected an is-a-directory error, got %v", err)
+	}
+}
+
+func TestParsePrivateKeyErrorDoesNotEchoKey(t *testing.T) {
+	_, err := ParsePrivateKey("", strings.Repeat("a", 63)+"z")
+	if !errors.Is(err, errInvalidHexKey) {
+		t.Fatalf("expected errInvalidHexKey, got %v", err)
+	}
+	if strings.Contains(err.Error(), "z") || strings.Contains(err.Error(), "invalid byte") {
+		t.Fatalf("error quotes key text: %v", err)
 	}
 }

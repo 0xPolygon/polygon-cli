@@ -133,12 +133,20 @@ func ParsePrivateKey(file string, key string) (*ecdsa.PrivateKey, error) {
 	return crypto.GenerateKey()
 }
 
+// errInvalidHexKey replaces the hex decoder's errors, which quote the offending
+// character and so would put part of a key into logs.
+var errInvalidHexKey = errors.New("not a 32-byte hex key")
+
 func parseHexKey(s string) (*ecdsa.PrivateKey, error) {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
 	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
 		s = s[2:]
 	}
-	return crypto.HexToECDSA(s)
+	key, err := crypto.HexToECDSA(s)
+	if err != nil {
+		return nil, errInvalidHexKey
+	}
+	return key, nil
 }
 
 // maxKeyFileSize bounds how much of a key file is read: a hex key is 64 bytes,
