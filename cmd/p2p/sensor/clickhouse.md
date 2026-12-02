@@ -150,7 +150,7 @@ erDiagram
         LowCardinality version "polycli version"
         UInt64 network_id
         DateTime64 started_at
-        DateTime64 seen_at "version column; TTL 14 days"
+        DateTime64 seen_at "version column, TTL clock"
     }
 
     blocks         ||--o| block_bodies : "hash (when a body is seen)"
@@ -180,7 +180,7 @@ at all) depending on the mermaid version.
 | `peers`                  | `MergeTree`                            | `(sensor_id, node_id, seen_at)`                      | 14d       |
 | `peer_messages`          | `MergeTree`                            | `(sensor_id, node_id, window_start, direction, msg)` | 14d       |
 | `peer_sessions`          | `MergeTree`                            | `(sensor_id, node_id, connected_at)`                 | 14d       |
-| `sensors`                | `ReplacingMergeTree(seen_at)`          | `(sensor_id, node_id)`                               | 14d       |
+| `sensors`                | `ReplacingMergeTree(seen_at)`          | `(sensor_id, node_id)`                               | 21d       |
 | `block_total_difficulty` | `ReplacingMergeTree(total_difficulty)` | `(hash)`                                             | forever   |
 | `block_events_first`     | `AggregatingMergeTree`                 | `(block_number, block_hash, sensor_id, source)`      | 14d       |
 | `tx_events_first`        | `AggregatingMergeTree`                 | `(tx_hash)`                                          | 14d       |
@@ -189,9 +189,11 @@ at all) depending on the mermaid version.
 | `reorg_detections`       | `MergeTree`                            | `(start_block, depth, detected_at)`                  | forever   |
 | `block_latency_metrics`  | `MergeTree`                            | `(scope, hours_analyzed, timestamp)`                 | forever   |
 
-**Retention is 14 days or forever, never anything in between.** Observations and
+**Retention is 14 days or forever, with one exception.** Observations and
 anything derived from them expire at 14 days; the content-addressed facts and the
-analysis-job tables are kept. So the growth question is only about the `forever`
+analysis-job tables are kept. `sensors` keeps 21 days, because it filters the peer
+tables and has to outlive their rows (see [The sensor's own
+identity](#the-sensors-own-identity)). So the growth question is only about the `forever`
 group — `block_txs` dominates it at roughly 47 GiB/year on mainnet (36.9 B/row on
 disk after merge, ~91 transactions per block).
 
@@ -639,7 +641,7 @@ its own. The filter needs no `FINAL`.
 
 The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it
 with `FINAL` for one row per identity with its latest `seen_at`, which doubles as
-when that sensor last ran. It is not a history of runs: a restart with the same
+when that sensor last ran, as long as that was within the TTL below. It is not a history of runs: a restart with the same
 key replaces the row, so `started_at` is only the latest run's start.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
@@ -648,11 +650,15 @@ local address; read the URL with `FINAL` or `argMax(url, seen_at)`, not `any`.
 The shutdown row keeps the URL from the last snapshot, since the p2p server has
 stopped by then.
 
-Rows expire 14 days after `seen_at`, like the peer tables they filter. A running
-sensor refreshes `seen_at` every snapshot, so its row never expires; a sensor
-whose key changes, or that runs without `--key` and gets a new node ID each run,
-stays excluded under its old node ID for as long as the peer rows it appears in
-are kept.
+Rows expire 21 days after `seen_at`, a week longer than the peer tables they
+filter. Those keep a row up to a day past 14 days (`ttl_only_drop_parts` on daily
+partitions), and other sensors keep writing rows about a crashed sensor until its
+connections time out, so a 14-day TTL would let a stopped sensor reappear as a
+peer at the end of the window. A sensor running with `--write-sensor` refreshes
+`seen_at` every snapshot, so its row never expires. A sensor whose key changes, or
+that runs without `--key` or `--key-file` and gets a new node ID each run, stays
+excluded under its old node ID for longer than the peer rows it appears in are
+kept.
 
 ### Write volume
 
