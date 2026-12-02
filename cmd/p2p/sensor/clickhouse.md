@@ -371,7 +371,7 @@ backfill a missing parent. It checks the hashes of recently enqueued block rows
 before querying, so a parent still waiting in its batch is not fetched again.
 
 Every write enqueues onto a per-table `rowBatcher` that flushes every
-`--clickhouse-flush-interval` (default 5s) or at a size threshold, retrying a failed batch up to 3 times. `add` is **non-blocking with
+`--clickhouse-flush-interval` (default 5s) or at a size threshold, making up to 3 attempts at a failed batch. `add` is **non-blocking with
 drop-on-full**, so a slow or unreachable database can never stall the sensor's hot
 path — it drops rows and logs the count instead.
 
@@ -632,10 +632,9 @@ first-seen time; the first-seen rollups keep no `node_id` and cannot be filtered
 afterwards. With `--write-sensor` (off by default) each sensor writes its own
 node ID, enode URL, polycli version and network ID to `sensors` at startup, on
 every `--peer-snapshot-interval` and when it shuts down, so other sensors' rows
-can be filtered out with `node_id NOT IN (SELECT node_id FROM sensors)`.
-Sensors on different networks can reach each other too, and since each network has
-its own database, the filter has to read every network's `sensors` table, not just
-its own:
+can be filtered out by node ID. Sensors on different networks can reach each
+other too, and since each network has its own database, the filter has to read
+every network's `sensors` table, not just its own:
 
 ```sql
 node_id NOT IN (SELECT node_id FROM <network_a>.sensors
@@ -650,14 +649,15 @@ sensors, group by `sensor_id` with `argMax(..., seen_at)`: a sensor whose key
 changed has a row per node ID. The `NOT IN` filter above only needs the set of
 node IDs, so it needs no `FINAL`.
 
-On SIGINT or SIGTERM the sensor queues a shutdown row after the 5s shutdown budget
-above and sends it when the database closes; with a healthy ClickHouse that lands
-within a container stop's grace period. If inserts are failing, the final flush
-keeps retrying (up to `chMaxFlushAttempts` attempts of `chFlushTimeout` each), and
-a grace period that ends first loses the shutdown row. SIGKILL or a crash write no
-shutdown row at all, and also lose rows still waiting in the batcher (flushed
-every `--clickhouse-flush-interval`). In those cases `seen_at` can be more than
-one `--peer-snapshot-interval` before the sensor stopped.
+On SIGINT or SIGTERM the sensor queues a shutdown row as soon as shutdown
+finishes, within the 5s shutdown budget above, and sends it when the database
+closes; with a healthy ClickHouse that lands within a container stop's grace
+period. If inserts are failing, the final flush makes up to 3 attempts of 30s
+each, after any flush already retrying, so it can take minutes, and a grace period
+that ends first loses the shutdown row. SIGKILL or a crash write no shutdown row
+at all, and also lose rows still waiting in the batcher (flushed every
+`--clickhouse-flush-interval`). In those cases `seen_at` can be more than one
+`--peer-snapshot-interval` before the sensor stopped.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
 follows the address NAT discovers after startup, so the startup row can hold a
