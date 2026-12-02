@@ -3,6 +3,7 @@ package p2p
 import (
 	"crypto/ecdsa"
 	"encoding/hex"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -124,23 +125,63 @@ func TestParsePrivateKeyKeepsUnparsableFile(t *testing.T) {
 	}
 }
 
-func TestParsePrivateKeyKeepsDanglingSymlink(t *testing.T) {
+func TestParsePrivateKeyCreatesSymlinkTarget(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need extra privileges on Windows")
 	}
 	dir := t.TempDir()
-	target := filepath.Join(dir, "target")
+	volume := filepath.Join(dir, "volume")
+	if err := os.Mkdir(volume, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	file := filepath.Join(dir, "nodekey")
-	if err := os.Symlink(target, file); err != nil {
+	if err := os.Symlink(filepath.Join("volume", "nodekey"), file); err != nil {
 		t.Fatal(err)
 	}
 
-	_, err := ParsePrivateKey(file, "")
-	if err == nil || !strings.Contains(err.Error(), "symlink to a missing file") {
-		t.Fatalf("expected a symlink error, got %v", err)
+	created, err := ParsePrivateKey(file, "")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
 	}
-	if _, err = os.Stat(target); !os.IsNotExist(err) {
-		t.Fatalf("a key was written through the symlink: %v", err)
+	info, err := os.Lstat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&fs.ModeSymlink == 0 {
+		t.Fatal("the symlink was replaced")
+	}
+	atTarget, err := crypto.LoadECDSA(filepath.Join(volume, "nodekey"))
+	if err != nil {
+		t.Fatalf("no key at the symlink target: %v", err)
+	}
+	if !created.Equal(atTarget) {
+		t.Fatal("the key at the target differs from the one returned")
+	}
+	loaded, err := ParsePrivateKey(file, "")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey through the symlink: %v", err)
+	}
+	if !created.Equal(loaded) {
+		t.Fatal("second run loaded a different key")
+	}
+}
+
+func TestParsePrivateKeyRejectsSymlinkLoop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need extra privileges on Windows")
+	}
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a")
+	b := filepath.Join(dir, "b")
+	if err := os.Symlink(b, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(a, b); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ParsePrivateKey(a, ""); err == nil {
+		t.Fatal("expected an error for a symlink loop")
 	}
 }
 
@@ -295,7 +336,7 @@ func TestParsePrivateKeyRejectsNonRegularFile(t *testing.T) {
 	}
 
 	_, err := ParsePrivateKey(dir, "")
-	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("expected a not-regular-file error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("expected an is-a-directory error, got %v", err)
 	}
 }

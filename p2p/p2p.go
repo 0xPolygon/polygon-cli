@@ -115,7 +115,8 @@ func ParseBootnodes(bootnodes string) ([]*enode.Node, error) {
 // 0x prefix.
 // If file is provided, it loads the key from it. If the file doesn't exist, it
 // generates a new key and creates the file, never replacing one that already
-// exists. Any other error (unreadable or unparsable file) is returned.
+// exists; if file is a symlink to a missing file, the key is created at the
+// symlink's target. Any other error (unreadable or unparsable file) is returned.
 // If key is provided instead, it parses the hex-encoded private key string.
 // If neither file nor key is provided, it generates and returns a new private key.
 func ParsePrivateKey(file string, key string) (*ecdsa.PrivateKey, error) {
@@ -154,7 +155,7 @@ func loadKeyFile(file string) (*ecdsa.PrivateKey, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
+		return nil, errors.New(describeNonRegular(info.Mode()))
 	}
 
 	f, err := os.Open(file)
@@ -181,17 +182,20 @@ func loadOrCreateKeyFile(file string) (*ecdsa.PrivateKey, error) {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("unable to load key file %s: %w", file, err)
 	}
-	if info, lerr := os.Lstat(file); lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
-		return nil, fmt.Errorf("key file %s is a symlink to a missing file", file)
+	// A symlink to a missing file (a stable path into a volume that is filled
+	// on first run) gets the key created at its target.
+	target, err := resolveSymlinks(file)
+	if err != nil {
+		return nil, fmt.Errorf("unable to resolve key file %s: %w", file, err)
 	}
 
 	privateKey, err = crypto.GenerateKey()
 	if err != nil {
 		return nil, fmt.Errorf("unable to generate a key for %s: %w", file, err)
 	}
-	created, err := createKeyFile(file, privateKey)
+	created, err := createKeyFile(target, privateKey)
 	if err != nil {
-		return nil, fmt.Errorf("unable to create key file %s: %w", file, err)
+		return nil, fmt.Errorf("unable to create key file %s: %w", target, err)
 	}
 	if !created {
 		// Another process created it since the load above; use its key.
@@ -202,8 +206,53 @@ func loadOrCreateKeyFile(file string) (*ecdsa.PrivateKey, error) {
 		return privateKey, nil
 	}
 
-	log.Warn().Str("file", file).Msg("Key file was not found, generated a new key file")
+	log.Warn().Str("file", target).Msg("Key file was not found, generated a new key file")
 	return privateKey, nil
+}
+
+// maxSymlinks bounds how many symlinks resolveSymlinks follows, so a loop
+// fails instead of spinning.
+const maxSymlinks = 8
+
+// resolveSymlinks follows symlinks from path until it reaches a name that is
+// not a symlink (here, one that does not exist yet) and returns that name.
+func resolveSymlinks(path string) (string, error) {
+	for range maxSymlinks {
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return path, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			return path, nil
+		}
+		link, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(path), link)
+		}
+		path = link
+	}
+	return "", fmt.Errorf("more than %d symlinks", maxSymlinks)
+}
+
+func describeNonRegular(mode fs.FileMode) string {
+	switch {
+	case mode.IsDir():
+		return "is a directory, not a key file"
+	case mode&fs.ModeNamedPipe != 0:
+		return "is a named pipe, not a key file"
+	case mode&fs.ModeSocket != 0:
+		return "is a socket, not a key file"
+	case mode&fs.ModeDevice != 0:
+		return "is a device, not a key file"
+	default:
+		return "is not a regular file"
+	}
 }
 
 // createKeyFile writes the key to a synced temp file in the same directory and
@@ -235,6 +284,7 @@ func createKeyFile(file string, key *ecdsa.PrivateKey) (bool, error) {
 	// ENOTSUP, ERROR_INVALID_FUNCTION on FAT), so fall back on any other error;
 	// a real problem such as a full disk fails the fallback too, and both
 	// errors are reported.
+	log.Warn().Err(err).Str("file", file).Msg("Unable to hard-link the new key file into place, writing it in place instead")
 	created, ferr := createKeyFileExclusive(file, key)
 	if ferr != nil {
 		return false, errors.Join(fmt.Errorf("link: %w", err), ferr)
@@ -274,7 +324,9 @@ func createKeyFileExclusive(file string, key *ecdsa.PrivateKey) (bool, error) {
 func writeKey(f *os.File, key *ecdsa.PrivateKey) error {
 	_, err := f.WriteString(hex.EncodeToString(crypto.FromECDSA(key)))
 	if err == nil {
-		err = f.Sync()
+		// Best effort: some filesystems (FUSE, 9p, virtiofs) fail fsync, and
+		// the key is still written.
+		_ = f.Sync()
 	}
 	return errors.Join(err, f.Close())
 }
