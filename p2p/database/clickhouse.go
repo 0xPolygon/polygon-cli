@@ -40,8 +40,9 @@ const (
 	DefaultClickHouseFlushInterval = 5 * time.Second
 	chFlushTimeout                 = 30 * time.Second
 	// chMaxFlushAttempts bounds attempts at a failed batch insert. Each retry
-	// is immediate and takes the next pooled (or a new) connection, recovering
-	// from a stale connection or a transient error; each attempt can still take
+	// is immediate and takes the next pooled (or a new) connection, so it can
+	// recover from a stale connection or a transient error, though several
+	// stale pooled connections can use up every attempt. Each attempt can take
 	// up to chFlushTimeout, so a hung server can hold a flush for minutes.
 	chMaxFlushAttempts = 3
 	chBlockBatch       = 5000

@@ -664,11 +664,11 @@ On SIGINT or SIGTERM the sensor queues a shutdown row as soon as shutdown
 finishes, within the 5s shutdown budget above. It goes out in the next periodic
 flush, or at the latest when the database closes; with a healthy ClickHouse that
 lands within a container stop's grace period. If inserts are failing, each flush
-makes up to 3 attempts, each capped at 30s, and the shutdown row can wait behind
-several full batches already queued. An attempt that has to open a new connection
-to an unreachable ClickHouse fails within the dial timeout (5s per host by
-default, or the DSN's `dial_timeout`), so each flush takes seconds, though several
-can still outlast a 10s stop grace period; a stale pooled connection, or a server
+makes up to 3 attempts, each capped at 30s, and the shutdown row can wait behind a
+flush that is already retrying. An attempt that has to open a new connection to an
+unreachable ClickHouse fails within the dial timeout (5s per host by default, or
+the DSN's `dial_timeout`), so one flush takes about 15s, already longer than
+Docker's default 10s stop grace period; a stale pooled connection, or a server
 that accepts connections but hangs, can hold each attempt for the full 30s, so it
 can take minutes. A grace period that ends first loses the shutdown row, and a
 second interrupt does not cut the final flush short: only a signal the sensor does
