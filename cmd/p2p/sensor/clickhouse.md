@@ -663,19 +663,21 @@ need the set of node IDs, so they need no `FINAL`.
 On SIGINT or SIGTERM the sensor queues a shutdown row as soon as shutdown
 finishes, within the 5s shutdown budget above. It goes out in the next periodic
 flush, or at the latest when the database closes; with a healthy ClickHouse that
-lands within a container stop's grace period. If inserts are failing, the flush
-makes up to 3 attempts, each capped at 30s, after any flush already retrying. An
-attempt that has to open a new connection to an unreachable ClickHouse fails
-within the dial timeout (5s per host by default, or the DSN's `dial_timeout`), so
-that takes seconds; a stale pooled connection, or a server that accepts
-connections but hangs, can hold each attempt for the full 30s, so it can take
-minutes. A grace period that ends first loses the shutdown row, and a second
-interrupt does not cut the final flush short: only SIGKILL stops it. SIGKILL, an
-OOM kill, a signal the sensor does not handle (such as SIGHUP or SIGQUIT) or a
-panic outside the main goroutine writes no shutdown row at all, and also loses
-rows still waiting in the batcher (flushed every `--clickhouse-flush-interval`); a
-panic in the main goroutine still runs the shutdown. In those cases `seen_at` can
-be more than one `--peer-snapshot-interval` before the sensor stopped.
+lands within a container stop's grace period. If inserts are failing, each flush
+makes up to 3 attempts, each capped at 30s, and the shutdown row can wait behind
+several full batches already queued. An attempt that has to open a new connection
+to an unreachable ClickHouse fails within the dial timeout (5s per host by
+default, or the DSN's `dial_timeout`), so each flush takes seconds, though several
+can still outlast a 10s stop grace period; a stale pooled connection, or a server
+that accepts connections but hangs, can hold each attempt for the full 30s, so it
+can take minutes. A grace period that ends first loses the shutdown row, and a
+second interrupt does not cut the final flush short: only a signal the sensor does
+not handle stops it. SIGKILL, an OOM kill, a signal the sensor does not handle
+(such as SIGHUP or SIGQUIT) or a panic outside the main goroutine writes no
+shutdown row at all, and also loses rows still waiting in the batcher (flushed
+every `--clickhouse-flush-interval`); a panic in the main goroutine after startup
+still runs the shutdown. In those cases `seen_at` can be more than one
+`--peer-snapshot-interval` before the sensor stopped.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
 follows the address NAT discovers after startup, so the startup row can hold a
