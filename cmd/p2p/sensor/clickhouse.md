@@ -642,15 +642,16 @@ node_id NOT IN (SELECT node_id FROM <network_a>.sensors
                 UNION ALL SELECT node_id FROM <network_b>.sensors)
 ```
 
-The filter needs no `FINAL`.
-
 The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it with
 `FINAL` for one row per identity with its latest `seen_at`, which is when that
-sensor last wrote its row: a crash or kill writes no shutdown row, so it can be up
-to one `--peer-snapshot-interval` before the sensor stopped. It is not a history
-of runs: a restart with the same key replaces the row, so `started_at` is only the
-latest run's start. To list sensors, group by `sensor_id` with
-`argMax(..., seen_at)`: a sensor whose key changed has a row per node ID.
+sensor last wrote its row. SIGINT and SIGTERM write the shutdown row; SIGKILL or a
+crash do not, and also lose rows still waiting in the batcher (flushed every
+`--clickhouse-flush-interval`), so `seen_at` can then be more than one
+`--peer-snapshot-interval` before the sensor stopped. It is not a history of runs:
+a restart with the same key replaces the row, so `started_at` is only the latest
+run's start. To list sensors, group by `sensor_id` with `argMax(..., seen_at)`: a
+sensor whose key changed has a row per node ID. The `NOT IN` filter above only
+needs the set of node IDs, so it needs no `FINAL`.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
 follows the address NAT discovers after startup, so the startup row can hold a
@@ -659,11 +660,13 @@ The shutdown row keeps the URL from the last snapshot, since the p2p server has
 stopped by then.
 
 The table is kept forever, so a node ID that has written a row stays excluded
-even if its sensor stops refreshing it (restarted without `--write-sensor`, or a
-long outage), and a sensor whose key changes stays excluded from older data under
-its previous node ID. A sensor run without `--key` or `--key-file`, or with a
-`--key-file` that does not survive a restart (polycli then generates and saves a
-new one), gets a new node ID, and so a new row, on every run.
+even if its sensor stops refreshing it (restarted with the same key but without
+`--write-sensor`, or a long outage), and a sensor whose key changes stays excluded
+from older data under its previous node ID. A sensor run without `--key` or
+`--key-file`, or with a `--key-file` polycli cannot load (missing, or corrupt:
+polycli then generates a new key and overwrites the file), gets a new node ID on
+every run. With `--write-sensor` that is a new row per run; without it, the new
+node ID is never excluded.
 
 ### Write volume
 
