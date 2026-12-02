@@ -150,7 +150,7 @@ erDiagram
         LowCardinality version "polycli version"
         UInt64 network_id
         DateTime64 started_at
-        DateTime64 seen_at "version column"
+        DateTime64 seen_at "version column; TTL 14 days"
     }
 
     blocks         ||--o| block_bodies : "hash (when a body is seen)"
@@ -180,7 +180,7 @@ at all) depending on the mermaid version.
 | `peers`                  | `MergeTree`                            | `(sensor_id, node_id, seen_at)`                      | 14d       |
 | `peer_messages`          | `MergeTree`                            | `(sensor_id, node_id, window_start, direction, msg)` | 14d       |
 | `peer_sessions`          | `MergeTree`                            | `(sensor_id, node_id, connected_at)`                 | 14d       |
-| `sensors`                | `ReplacingMergeTree(seen_at)`          | `(sensor_id, node_id)`                               | forever   |
+| `sensors`                | `ReplacingMergeTree(seen_at)`          | `(sensor_id, node_id)`                               | 14d       |
 | `block_total_difficulty` | `ReplacingMergeTree(total_difficulty)` | `(hash)`                                             | forever   |
 | `block_events_first`     | `AggregatingMergeTree`                 | `(block_number, block_hash, sensor_id, source)`      | 14d       |
 | `tx_events_first`        | `AggregatingMergeTree`                 | `(tx_hash)`                                          | 14d       |
@@ -633,6 +633,9 @@ afterwards. With `--write-sensor` (off by default) each sensor writes its own
 node ID, enode URL, polycli version and network ID to `sensors` at startup, on
 every `--peer-snapshot-interval` and when it shuts down, so other sensors' rows
 can be filtered out with `node_id NOT IN (SELECT node_id FROM sensors)`.
+Sensors on different networks can reach each other too, so when each network has
+its own database, the filter has to read every network's `sensors` table, not just
+its own. The filter needs no `FINAL`.
 
 The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it
 with `FINAL` for one row per identity with its latest `seen_at`, which doubles as
@@ -645,8 +648,11 @@ local address; read the URL with `FINAL` or `argMax(url, seen_at)`, not `any`.
 The shutdown row keeps the URL from the last snapshot, since the p2p server has
 stopped by then.
 
-The table is kept forever, so a sensor whose key changes stays excluded from
-older data under its previous node ID.
+Rows expire 14 days after `seen_at`, like the peer tables they filter. A running
+sensor refreshes `seen_at` every snapshot, so its row never expires; a sensor
+whose key changes, or that runs without `--key` and gets a new node ID each run,
+stays excluded under its old node ID for as long as the peer rows it appears in
+are kept.
 
 ### Write volume
 
