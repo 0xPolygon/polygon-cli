@@ -209,8 +209,8 @@ func loadOrCreateKeyFile(file string) (*ecdsa.PrivateKey, error) {
 // createKeyFile writes the key to a synced temp file in the same directory and
 // hard-links it to file, so the key appears complete or not at all and an
 // existing file is never replaced. It reports false if file already exists.
-// Where hard links are not supported or not permitted it falls back to
-// createKeyFileExclusive, which is not atomic: a crash mid-write, or a
+// If linking fails for any other reason (usually no hard-link support) it falls
+// back to createKeyFileExclusive, which is not atomic: a crash mid-write, or a
 // concurrent reader, can see an empty or partial file.
 func createKeyFile(file string, key *ecdsa.PrivateKey) (bool, error) {
 	tmp, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+".tmp-*")
@@ -231,10 +231,15 @@ func createKeyFile(file string, key *ecdsa.PrivateKey) (bool, error) {
 	if errors.Is(err, fs.ErrExist) {
 		return false, nil
 	}
-	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, fs.ErrPermission) {
-		return createKeyFileExclusive(file, key)
+	// Platforms report missing hard-link support in different ways (EPERM,
+	// ENOTSUP, ERROR_INVALID_FUNCTION on FAT), so fall back on any other error;
+	// a real problem such as a full disk fails the fallback too, and both
+	// errors are reported.
+	created, ferr := createKeyFileExclusive(file, key)
+	if ferr != nil {
+		return false, errors.Join(fmt.Errorf("link: %w", err), ferr)
 	}
-	return false, err
+	return created, nil
 }
 
 // syncDir makes a new directory entry durable. Best effort: not every platform

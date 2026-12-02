@@ -218,7 +218,21 @@ func TestParsePrivateKeyLeavesNoTempFiles(t *testing.T) {
 }
 
 func TestParsePrivateKeyConcurrentCreateAgrees(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "nodekey")
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(probe, probe+"-link"); err != nil {
+		t.Skipf("no hard links here, so creation is not atomic: %v", err)
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(probe + "-link"); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "nodekey")
 	const n = 16
 	keys := make([]*ecdsa.PrivateKey, n)
 	errs := make([]error, n)
