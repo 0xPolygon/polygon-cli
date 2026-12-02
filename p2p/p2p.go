@@ -148,6 +148,15 @@ func parseHexKey(s string) (*ecdsa.PrivateKey, error) {
 const maxKeyFileSize = 1024
 
 func loadKeyFile(file string) (*ecdsa.PrivateKey, error) {
+	// Stat first: opening or reading a FIFO or a device can block forever.
+	info, err := os.Stat(file)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
+	}
+
 	f, err := os.Open(file)
 	if err != nil {
 		return nil, err
@@ -200,7 +209,9 @@ func loadOrCreateKeyFile(file string) (*ecdsa.PrivateKey, error) {
 // createKeyFile writes the key to a synced temp file in the same directory and
 // hard-links it to file, so the key appears complete or not at all and an
 // existing file is never replaced. It reports false if file already exists.
-// Where hard links are not supported it falls back to createKeyFileExclusive.
+// Where hard links are not supported or not permitted it falls back to
+// createKeyFileExclusive, which is not atomic: a crash mid-write, or a
+// concurrent reader, can see an empty or partial file.
 func createKeyFile(file string, key *ecdsa.PrivateKey) (bool, error) {
 	tmp, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+".tmp-*")
 	if err != nil {
@@ -214,12 +225,27 @@ func createKeyFile(file string, key *ecdsa.PrivateKey) (bool, error) {
 
 	err = os.Link(tmp.Name(), file)
 	if err == nil {
+		syncDir(filepath.Dir(file))
 		return true, nil
 	}
 	if errors.Is(err, fs.ErrExist) {
 		return false, nil
 	}
-	return createKeyFileExclusive(file, key)
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, fs.ErrPermission) {
+		return createKeyFileExclusive(file, key)
+	}
+	return false, err
+}
+
+// syncDir makes a new directory entry durable. Best effort: not every platform
+// can sync a directory, and the key itself is already synced.
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 // createKeyFileExclusive creates file with O_EXCL and writes the key into it,
@@ -236,6 +262,7 @@ func createKeyFileExclusive(file string, key *ecdsa.PrivateKey) (bool, error) {
 	if err = writeKey(f, key); err != nil {
 		return false, errors.Join(err, os.Remove(file))
 	}
+	syncDir(filepath.Dir(file))
 	return true, nil
 }
 

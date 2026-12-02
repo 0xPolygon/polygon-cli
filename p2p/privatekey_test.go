@@ -273,3 +273,15 @@ func TestCreateKeyFileExclusiveNeverReplaces(t *testing.T) {
 		t.Fatal("existing key file was replaced")
 	}
 }
+
+func TestParsePrivateKeyRejectsNonRegularFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "nodekey")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ParsePrivateKey(dir, "")
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected a not-regular-file error, got %v", err)
+	}
+}
