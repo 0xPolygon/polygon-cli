@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -140,10 +142,24 @@ func parseHexKey(s string) (*ecdsa.PrivateKey, error) {
 	return crypto.HexToECDSA(s)
 }
 
+// maxKeyFileSize bounds how much of a key file is read: a hex key is 64 bytes,
+// so anything much larger is the wrong file, and reading it whole could hang
+// or exhaust memory.
+const maxKeyFileSize = 1024
+
 func loadKeyFile(file string) (*ecdsa.PrivateKey, error) {
-	b, err := os.ReadFile(file)
+	f, err := os.Open(file)
 	if err != nil {
 		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	b, err := io.ReadAll(io.LimitReader(f, maxKeyFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxKeyFileSize {
+		return nil, fmt.Errorf("larger than %d bytes, not a key file", maxKeyFileSize)
 	}
 	return parseHexKey(string(b))
 }
@@ -156,38 +172,77 @@ func loadOrCreateKeyFile(file string) (*ecdsa.PrivateKey, error) {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("unable to load key file %s: %w", file, err)
 	}
+	if info, lerr := os.Lstat(file); lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return nil, fmt.Errorf("key file %s is a symlink to a missing file", file)
+	}
 
 	privateKey, err = crypto.GenerateKey()
 	if err != nil {
 		return nil, fmt.Errorf("unable to generate a key for %s: %w", file, err)
 	}
-
-	// O_EXCL so an existing file is never replaced: one created since the load
-	// above is loaded instead. A process creating it at the same moment may not
-	// have written the key yet, so this load can fail; it never overwrites.
-	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, fs.ErrExist) {
+	created, err := createKeyFile(file, privateKey)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create key file %s: %w", file, err)
+	}
+	if !created {
+		// Another process created it since the load above; use its key.
 		privateKey, err = loadKeyFile(file)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("key file %s is a symlink to a missing file", file)
-		}
 		if err != nil {
 			return nil, fmt.Errorf("unable to load key file %s: %w", file, err)
 		}
 		return privateKey, nil
 	}
-	if err != nil {
-		return nil, fmt.Errorf("unable to create key file %s: %w", file, err)
-	}
-	_, err = f.WriteString(hex.EncodeToString(crypto.FromECDSA(privateKey)))
-	if err = errors.Join(err, f.Close()); err != nil {
-		// Remove the empty or partial file, or every later start fails on it.
-		return nil, errors.Join(
-			fmt.Errorf("unable to write key file %s: %w", file, err),
-			os.Remove(file),
-		)
-	}
 
 	log.Warn().Str("file", file).Msg("Key file was not found, generated a new key file")
 	return privateKey, nil
+}
+
+// createKeyFile writes the key to a synced temp file in the same directory and
+// hard-links it to file, so the key appears complete or not at all and an
+// existing file is never replaced. It reports false if file already exists.
+// Where hard links are not supported it falls back to createKeyFileExclusive.
+func createKeyFile(file string, key *ecdsa.PrivateKey) (bool, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+".tmp-*")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+
+	if err = writeKey(tmp, key); err != nil {
+		return false, err
+	}
+
+	err = os.Link(tmp.Name(), file)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return false, nil
+	}
+	return createKeyFileExclusive(file, key)
+}
+
+// createKeyFileExclusive creates file with O_EXCL and writes the key into it,
+// removing the file again if the write fails. It reports false if file
+// already exists.
+func createKeyFileExclusive(file string, key *ecdsa.PrivateKey) (bool, error) {
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err = writeKey(f, key); err != nil {
+		return false, errors.Join(err, os.Remove(file))
+	}
+	return true, nil
+}
+
+func writeKey(f *os.File, key *ecdsa.PrivateKey) error {
+	_, err := f.WriteString(hex.EncodeToString(crypto.FromECDSA(key)))
+	if err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
 }

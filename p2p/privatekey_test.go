@@ -1,11 +1,13 @@
 package p2p
 
 import (
+	"crypto/ecdsa"
 	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -174,5 +176,100 @@ func TestParsePrivateKeyKeepsUnreadableFile(t *testing.T) {
 	}
 	if !key.Equal(got) {
 		t.Fatal("key file was overwritten")
+	}
+}
+
+func TestParsePrivateKeyRejectsOversizedFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "nodekey")
+	content := []byte(strings.Repeat("a", maxKeyFileSize+1))
+	if err := os.WriteFile(file, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ParsePrivateKey(file, "")
+	if err == nil || !strings.Contains(err.Error(), "not a key file") {
+		t.Fatalf("expected a size error, got %v", err)
+	}
+	after, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(content) {
+		t.Fatal("key file was overwritten")
+	}
+}
+
+func TestParsePrivateKeyLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := ParsePrivateKey(filepath.Join(dir, "nodekey"), ""); err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "nodekey" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("directory holds %v, want only nodekey", names)
+	}
+}
+
+func TestParsePrivateKeyConcurrentCreateAgrees(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "nodekey")
+	const n = 16
+	keys := make([]*ecdsa.PrivateKey, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			keys[i], errs[i] = ParsePrivateKey(file, "")
+		}()
+	}
+	wg.Wait()
+
+	onDisk, err := crypto.LoadECDSA(file)
+	if err != nil {
+		t.Fatalf("key file does not load: %v", err)
+	}
+	for i := range n {
+		if errs[i] != nil {
+			t.Fatalf("call %d: %v", i, errs[i])
+		}
+		if !onDisk.Equal(keys[i]) {
+			t.Fatalf("call %d returned a key that is not the one on disk", i)
+		}
+	}
+}
+
+func TestCreateKeyFileExclusiveNeverReplaces(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "nodekey")
+	first, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := createKeyFileExclusive(file, first)
+	if err != nil || !created {
+		t.Fatalf("first create: created=%v err=%v", created, err)
+	}
+
+	second, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err = createKeyFileExclusive(file, second)
+	if err != nil || created {
+		t.Fatalf("second create: created=%v err=%v", created, err)
+	}
+	got, err := crypto.LoadECDSA(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.Equal(got) {
+		t.Fatal("existing key file was replaced")
 	}
 }
