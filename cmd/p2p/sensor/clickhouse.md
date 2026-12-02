@@ -633,7 +633,7 @@ afterwards. With `--write-sensor` (off by default) each sensor writes its own
 node ID, enode URL, polycli version and network ID to `sensors` at startup, on
 every `--peer-snapshot-interval` and when it shuts down, so other sensors' rows
 can be filtered out with `node_id NOT IN (SELECT node_id FROM sensors)`.
-Sensors on different networks can reach each other too, so when each network has
+Sensors on different networks can reach each other too, and since each network has
 its own database, the filter has to read every network's `sensors` table, not just
 its own:
 
@@ -644,17 +644,20 @@ node_id NOT IN (SELECT node_id FROM <network_a>.sensors
 
 The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it with
 `FINAL` for one row per identity with its latest `seen_at`, which is when that
-sensor last queued its row. SIGINT and SIGTERM normally write the shutdown row,
-but it is queued only after up to 5s of peer shutdown and sent in the final flush,
-which retries a failing insert for up to about 90s, so a stop grace period that
-ends first (Docker's default is 10s) loses it; SIGKILL or a crash do not, and also
-lose rows still waiting in the batcher (flushed every
-`--clickhouse-flush-interval`), so `seen_at` can then be more than one
-`--peer-snapshot-interval` before the sensor stopped. It is not a history of runs:
-a restart with the same key replaces the row, so `started_at` is only the latest
-run's start. To list sensors, group by `sensor_id` with `argMax(..., seen_at)`: a
-sensor whose key changed has a row per node ID. The `NOT IN` filter above only
-needs the set of node IDs, so it needs no `FINAL`.
+sensor last queued its row. It is not a history of runs: a restart with the same
+key replaces the row, so `started_at` is only the latest run's start. To list
+sensors, group by `sensor_id` with `argMax(..., seen_at)`: a sensor whose key
+changed has a row per node ID. The `NOT IN` filter above only needs the set of
+node IDs, so it needs no `FINAL`.
+
+On SIGINT or SIGTERM the sensor queues a shutdown row after the 5s shutdown budget
+above and sends it when the database closes; with a healthy ClickHouse that lands
+within a container stop's grace period. If inserts are failing, the final flush
+keeps retrying (up to `chMaxFlushAttempts` attempts of `chFlushTimeout` each), and
+a grace period that ends first loses the shutdown row. SIGKILL or a crash write no
+shutdown row at all, and also lose rows still waiting in the batcher (flushed
+every `--clickhouse-flush-interval`). In those cases `seen_at` can be more than
+one `--peer-snapshot-interval` before the sensor stopped.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
 follows the address NAT discovers after startup, so the startup row can hold a
