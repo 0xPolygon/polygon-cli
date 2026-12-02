@@ -24,7 +24,8 @@ func TestParsePrivateKeyCreatesMissingFile(t *testing.T) {
 	if !created.Equal(loaded) {
 		t.Fatal("second run loaded a different key than the first run saved")
 	}
-	if geth, err := crypto.LoadECDSA(file); err != nil || !created.Equal(geth) {
+	geth, err := crypto.LoadECDSA(file)
+	if err != nil || !created.Equal(geth) {
 		t.Fatalf("created file does not load with crypto.LoadECDSA: %v", err)
 	}
 	info, err := os.Stat(file)
@@ -42,7 +43,7 @@ func TestParsePrivateKeyLoadsExistingFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := crypto.SaveECDSA(file, want); err != nil {
+	if err = crypto.SaveECDSA(file, want); err != nil {
 		t.Fatal(err)
 	}
 
@@ -141,18 +142,18 @@ func TestParsePrivateKeyKeepsUnreadableFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := crypto.SaveECDSA(file, key); err != nil {
+	if err = crypto.SaveECDSA(file, key); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(file, 0o000); err != nil {
+	if err = os.Chmod(file, 0o000); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(file, 0o600) })
 
-	if _, err := ParsePrivateKey(file, ""); err == nil {
+	if _, err = ParsePrivateKey(file, ""); err == nil {
 		t.Fatal("expected an error for an unreadable key file")
 	}
-	if err := os.Chmod(file, 0o600); err != nil {
+	if err = os.Chmod(file, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	got, err := crypto.LoadECDSA(file)
