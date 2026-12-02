@@ -632,9 +632,15 @@ first-seen time; the first-seen rollups keep no `node_id` and cannot be filtered
 afterwards. With `--write-sensor` (off by default) each sensor writes its own
 node ID, enode URL, polycli version and network ID to `sensors` at startup, on
 every `--peer-snapshot-interval` and when it shuts down, so other sensors' rows
-can be filtered out by node ID. Sensors on different networks can reach each
-other too, and since each network has its own database, the filter has to read
-every network's `sensors` table, not just its own:
+can be filtered out by node ID. With a single network database that is:
+
+```sql
+node_id NOT IN (SELECT node_id FROM sensors)
+```
+
+Sensors on different networks can reach each other too, and since each network
+has its own database, the filter has to read every network's `sensors` table,
+not just its own:
 
 ```sql
 node_id NOT IN (SELECT node_id FROM <network_a>.sensors
@@ -643,20 +649,25 @@ node_id NOT IN (SELECT node_id FROM <network_a>.sensors
 
 The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it with
 `FINAL` for one row per identity with its latest `seen_at`, which is when that
-sensor last queued its row. It is not a history of runs: a restart with the same
-key replaces the row, so `started_at` is only the latest run's start. To list
-sensors, group by `sensor_id` with `argMax(..., seen_at)`: a sensor whose key
-changed has a row per node ID. The `NOT IN` filter above only needs the set of
-node IDs, so it needs no `FINAL`.
+sensor last queued a row that reached the database; rows dropped during a database
+outage leave it older than the sensor's last write. It is not a history of runs: a
+restart with the same key replaces the row, so `started_at` is only the latest
+run's start. To list sensors, group by `sensor_id` with `argMax(..., seen_at)`: a
+sensor whose key changed has a row per node ID. The `NOT IN` filters above only
+need the set of node IDs, so they need no `FINAL`.
 
 On SIGINT or SIGTERM the sensor queues a shutdown row as soon as shutdown
 finishes, within the 5s shutdown budget above, and sends it when the database
 closes; with a healthy ClickHouse that lands within a container stop's grace
-period. If inserts are failing, the final flush makes up to 3 attempts of 30s
-each, after any flush already retrying, so it can take minutes, and a grace period
-that ends first loses the shutdown row. SIGKILL or a crash write no shutdown row
-at all, and also lose rows still waiting in the batcher (flushed every
-`--clickhouse-flush-interval`). In those cases `seen_at` can be more than one
+period. If inserts are failing, the final flush makes up to 3 attempts, each
+capped at 30s, after any flush already retrying. With ClickHouse unreachable each
+attempt fails within the 5s dial timeout, so that takes seconds; a server that
+accepts connections but hangs can hold it for minutes. A grace period that ends
+first loses the shutdown row, and a second interrupt does not cut the final flush
+short: only SIGKILL stops it. SIGKILL, an OOM kill or a panic outside the main
+goroutine writes no shutdown row at all, and also loses rows still waiting in the
+batcher (flushed every `--clickhouse-flush-interval`); a panic in the main
+goroutine still runs the shutdown. In those cases `seen_at` can be more than one
 `--peer-snapshot-interval` before the sensor stopped.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
