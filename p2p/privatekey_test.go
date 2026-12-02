@@ -166,6 +166,62 @@ func TestParsePrivateKeyCreatesSymlinkTarget(t *testing.T) {
 	}
 }
 
+func TestParsePrivateKeyResolvesRelativeSymlinkFromRealDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need extra privileges on Windows")
+	}
+	root := t.TempDir()
+	sub := filepath.Join(root, "real", "sub")
+	data := filepath.Join(root, "real", "data")
+	for _, dir := range []string{sub, data} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(sub, filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "data", "nodekey"), filepath.Join(sub, "nodekey")); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "alias", "nodekey")
+
+	created, err := ParsePrivateKey(file, "")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	atTarget, err := crypto.LoadECDSA(filepath.Join(data, "nodekey"))
+	if err != nil {
+		t.Fatalf("no key where the kernel resolves the symlink: %v", err)
+	}
+	if !created.Equal(atTarget) {
+		t.Fatal("the key at the target differs from the one returned")
+	}
+	loaded, err := ParsePrivateKey(file, "")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey through the symlinks: %v", err)
+	}
+	if !created.Equal(loaded) {
+		t.Fatal("second run loaded a different key")
+	}
+}
+
+func TestParsePrivateKeyCreatesLongNamedFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), strings.Repeat("k", 250))
+
+	created, err := ParsePrivateKey(file, "")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	loaded, err := ParsePrivateKey(file, "")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey on the created file: %v", err)
+	}
+	if !created.Equal(loaded) {
+		t.Fatal("second run loaded a different key")
+	}
+}
+
 func TestParsePrivateKeyRejectsSymlinkLoop(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need extra privileges on Windows")

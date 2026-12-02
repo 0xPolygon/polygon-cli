@@ -210,14 +210,25 @@ func loadOrCreateKeyFile(file string) (*ecdsa.PrivateKey, error) {
 	return privateKey, nil
 }
 
-// maxSymlinks bounds how many symlinks resolveSymlinks follows, so a loop
-// fails instead of spinning.
-const maxSymlinks = 8
+// maxSymlinks bounds how many symlinks resolveSymlinks follows, matching the
+// Linux limit, so a loop fails instead of spinning.
+const maxSymlinks = 40
 
 // resolveSymlinks follows symlinks from path until it reaches a name that is
 // not a symlink (here, one that does not exist yet) and returns that name.
+// Each hop resolves the directory's real location first, because the kernel
+// resolves a relative link target from there, not from the path as written.
 func resolveSymlinks(path string) (string, error) {
 	for range maxSymlinks {
+		dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return path, nil
+			}
+			return "", err
+		}
+		path = filepath.Join(dir, filepath.Base(path))
+
 		info, err := os.Lstat(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			return path, nil
@@ -233,7 +244,7 @@ func resolveSymlinks(path string) (string, error) {
 			return "", err
 		}
 		if !filepath.IsAbs(link) {
-			link = filepath.Join(filepath.Dir(path), link)
+			link = filepath.Join(dir, link)
 		}
 		path = link
 	}
@@ -264,7 +275,8 @@ func describeNonRegular(mode fs.FileMode) string {
 func createKeyFile(file string, key *ecdsa.PrivateKey) (bool, error) {
 	tmp, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+".tmp-*")
 	if err != nil {
-		return false, err
+		// For example a name too long once the temp suffix is added.
+		return fallBackToExclusive(file, key, fmt.Errorf("temp file: %w", err))
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 
@@ -281,13 +293,18 @@ func createKeyFile(file string, key *ecdsa.PrivateKey) (bool, error) {
 		return false, nil
 	}
 	// Platforms report missing hard-link support in different ways (EPERM,
-	// ENOTSUP, ERROR_INVALID_FUNCTION on FAT), so fall back on any other error;
-	// a real problem such as a full disk fails the fallback too, and both
-	// errors are reported.
-	log.Warn().Err(err).Str("file", file).Msg("Unable to hard-link the new key file into place, writing it in place instead")
-	created, ferr := createKeyFileExclusive(file, key)
-	if ferr != nil {
-		return false, errors.Join(fmt.Errorf("link: %w", err), ferr)
+	// ENOTSUP, ERROR_INVALID_FUNCTION on FAT), so fall back on any other error.
+	return fallBackToExclusive(file, key, fmt.Errorf("link: %w", err))
+}
+
+// fallBackToExclusive writes the key in place with createKeyFileExclusive after
+// the atomic path failed with cause. A real problem such as a full disk fails
+// the fallback too, and both errors are reported.
+func fallBackToExclusive(file string, key *ecdsa.PrivateKey, cause error) (bool, error) {
+	log.Warn().Err(cause).Str("file", file).Msg("Unable to write the new key file atomically, writing it in place instead")
+	created, err := createKeyFileExclusive(file, key)
+	if err != nil {
+		return false, errors.Join(cause, err)
 	}
 	return created, nil
 }
