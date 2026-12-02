@@ -644,15 +644,17 @@ node_id NOT IN (SELECT node_id FROM <network_a>.sensors
 
 The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it with
 `FINAL` for one row per identity with its latest `seen_at`, which is when that
-sensor last queued its row. SIGINT and SIGTERM normally write the shutdown row (it
-is queued after up to 5s of peer shutdown, so a shorter stop grace period can cut
-it off); SIGKILL or a crash do not, and also lose rows still waiting in the
-batcher (flushed every `--clickhouse-flush-interval`), so `seen_at` can then be
-more than one `--peer-snapshot-interval` before the sensor stopped. It is not a
-history of runs: a restart with the same key replaces the row, so `started_at` is
-only the latest run's start. To list sensors, group by `sensor_id` with
-`argMax(..., seen_at)`: a sensor whose key changed has a row per node ID. The
-`NOT IN` filter above only needs the set of node IDs, so it needs no `FINAL`.
+sensor last queued its row. SIGINT and SIGTERM normally write the shutdown row,
+but it is queued only after up to 5s of peer shutdown and sent in the final flush,
+which retries a failing insert for up to about 90s, so a stop grace period that
+ends first (Docker's default is 10s) loses it; SIGKILL or a crash do not, and also
+lose rows still waiting in the batcher (flushed every
+`--clickhouse-flush-interval`), so `seen_at` can then be more than one
+`--peer-snapshot-interval` before the sensor stopped. It is not a history of runs:
+a restart with the same key replaces the row, so `started_at` is only the latest
+run's start. To list sensors, group by `sensor_id` with `argMax(..., seen_at)`: a
+sensor whose key changed has a row per node ID. The `NOT IN` filter above only
+needs the set of node IDs, so it needs no `FINAL`.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
 follows the address NAT discovers after startup, so the startup row can hold a
@@ -666,8 +668,9 @@ if its sensor stops refreshing it (restarted with the same key but without
 from older data under its previous node ID. A sensor run without `--key` or
 `--key-file`, or whose `--key-file` is on storage that does not survive a restart,
 gets a new node ID on every run. With `--write-sensor` that is a new row per run;
-without it, the new node ID is never excluded. A missing `--key-file` is created
-with a new key, which later runs load, so the node ID changes only once.
+without it, the new node ID is never excluded. A missing `--key-file` on
+persistent storage is created with a new key, which later runs load, so the node
+ID changes only once.
 
 ### Write volume
 
