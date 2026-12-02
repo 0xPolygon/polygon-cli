@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -64,11 +65,12 @@ func TestParsePrivateKeyToleratesPrefixAndWhitespace(t *testing.T) {
 	hexKey := hex.EncodeToString(crypto.FromECDSA(want))
 	cases := map[string]string{
 		"0x prefix":          "0x" + hexKey,
+		"0X prefix":          "0X" + hexKey,
 		"trailing newlines":  hexKey + "\n\n\n",
 		"surrounding spaces": "  " + hexKey + " \n",
 	}
 	for name, content := range cases {
-		t.Run(name, func(t *testing.T) {
+		t.Run("file "+name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "nodekey")
 			if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
 				t.Fatal(err)
@@ -80,6 +82,15 @@ func TestParsePrivateKeyToleratesPrefixAndWhitespace(t *testing.T) {
 			}
 			if !want.Equal(got) {
 				t.Fatal("loaded a different key than the one in the file")
+			}
+		})
+		t.Run("key "+name, func(t *testing.T) {
+			got, err := ParsePrivateKey("", content)
+			if err != nil {
+				t.Fatalf("ParsePrivateKey: %v", err)
+			}
+			if !want.Equal(got) {
+				t.Fatal("parsed a different key than the one given")
 			}
 		})
 	}
@@ -122,10 +133,11 @@ func TestParsePrivateKeyKeepsDanglingSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := ParsePrivateKey(file, ""); err == nil {
-		t.Fatal("expected an error for a symlink whose target is missing")
+	_, err := ParsePrivateKey(file, "")
+	if err == nil || !strings.Contains(err.Error(), "symlink to a missing file") {
+		t.Fatalf("expected a symlink error, got %v", err)
 	}
-	if _, err := os.Stat(target); !os.IsNotExist(err) {
+	if _, err = os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("a key was written through the symlink: %v", err)
 	}
 }
