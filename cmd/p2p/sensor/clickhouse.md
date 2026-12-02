@@ -604,18 +604,20 @@ protocol's return, so the session is held until then. The sensor ended a session
 only if the reason is its own handler's error: a handler that fails because the
 peer had already gone reports the peer's reason instead.
 
-On shutdown the sensor disconnects its peers with `client quitting` and stops
-the p2p server, and keeps recording drops until every connection has finished
-and every session has its drop event. The whole shutdown, including stopping
-the server, shares one 5s budget before the database closes, so buffered rows
-are flushed within a container stop's grace period; a second interrupt cuts it
-short. Sessions the sensor ended this way are written as ended by the sensor
-with reason `sensor stopped`; a peer that leaves on its own during shutdown
-keeps its reason. The drop event carries only the reason's text, so a peer that
-itself sends `client quitting` during shutdown is recorded as `sensor stopped`
-too. Anything still unresolved is then written before the database closes: a
-message the sensor rejected keeps its error; otherwise as `sensor stopped` if it
-ended during shutdown, from the protocol's own error, or `no drop event`.
+On shutdown the sensor disconnects its peers with `client quitting` and stops the
+p2p server, and keeps recording drops until every connection has finished and
+every session has its drop event. The whole shutdown, including stopping the
+server, shares one 5s budget before the database closes, so with a healthy
+database buffered rows are flushed within a container stop's grace period; a
+second interrupt cuts that 5s peer shutdown short, but not the final database
+flush (see [The sensor's own identity](#the-sensors-own-identity)). Sessions the
+sensor ended this way are written as ended by the sensor with reason `sensor
+stopped`; a peer that leaves on its own during shutdown keeps its reason. The drop
+event carries only the reason's text, so a peer that itself sends `client
+quitting` during shutdown is recorded as `sensor stopped` too. Anything still
+unresolved is then written before the database closes: a message the sensor
+rejected keeps its error; otherwise as `sensor stopped` if it ended during
+shutdown, from the protocol's own error, or `no drop event`.
 
 Sessions open when the sensor crashes or is killed are never written; their
 traffic up to the last flush is in `peer_messages`.
@@ -664,15 +666,16 @@ flush, or at the latest when the database closes; with a healthy ClickHouse that
 lands within a container stop's grace period. If inserts are failing, the flush
 makes up to 3 attempts, each capped at 30s, after any flush already retrying. An
 attempt that has to open a new connection to an unreachable ClickHouse fails
-within the 5s dial timeout, so that takes seconds; a stale pooled connection, or a
-server that accepts connections but hangs, can hold each attempt for the full 30s,
-so it can take minutes. A grace period that ends first loses the shutdown row, and
-a second interrupt does not cut the final flush short: only SIGKILL stops it.
-SIGKILL, an OOM kill or a panic outside the main goroutine writes no shutdown row
-at all, and also loses rows still waiting in the batcher (flushed every
-`--clickhouse-flush-interval`); a panic in the main goroutine still runs the
-shutdown. In those cases `seen_at` can be more than one `--peer-snapshot-interval`
-before the sensor stopped.
+within the dial timeout (5s per host by default, or the DSN's `dial_timeout`), so
+that takes seconds; a stale pooled connection, or a server that accepts
+connections but hangs, can hold each attempt for the full 30s, so it can take
+minutes. A grace period that ends first loses the shutdown row, and a second
+interrupt does not cut the final flush short: only SIGKILL stops it. SIGKILL, an
+OOM kill, a signal the sensor does not handle (such as SIGHUP or SIGQUIT) or a
+panic outside the main goroutine writes no shutdown row at all, and also loses
+rows still waiting in the batcher (flushed every `--clickhouse-flush-interval`); a
+panic in the main goroutine still runs the shutdown. In those cases `seen_at` can
+be more than one `--peer-snapshot-interval` before the sensor stopped.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
 follows the address NAT discovers after startup, so the startup row can hold a
