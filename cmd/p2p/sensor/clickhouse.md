@@ -190,10 +190,10 @@ at all) depending on the mermaid version.
 | `block_latency_metrics`  | `MergeTree`                            | `(scope, hours_analyzed, timestamp)`                 | forever   |
 
 **Retention is 14 days or forever, never anything in between.** Observations and
-anything derived from them expire at 14 days; the content-addressed facts and the
-analysis-job tables are kept. So the growth question is only about the `forever`
-group — `block_txs` dominates it at roughly 47 GiB/year on mainnet (36.9 B/row on
-disk after merge, ~91 transactions per block).
+anything derived from them expire at 14 days; the content-addressed facts, the
+analysis-job tables and `sensors` are kept. So the growth question is only about
+the `forever` group — `block_txs` dominates it at roughly 47 GiB/year on mainnet
+(36.9 B/row on disk after merge, ~91 transactions per block).
 
 Things the diagram cannot carry:
 
@@ -371,9 +371,10 @@ backfill a missing parent. It checks the hashes of recently enqueued block rows
 before querying, so a parent still waiting in its batch is not fetched again.
 
 Every write enqueues onto a per-table `rowBatcher` that flushes every
-`--clickhouse-flush-interval` (default 5s) or at a size threshold, retrying a failed batch up to 3 times. `add` is **non-blocking with
-drop-on-full**, so a slow or unreachable database can never stall the sensor's hot
-path — it drops rows and logs the count instead.
+`--clickhouse-flush-interval` (default 5s) or at a size threshold, trying each
+batch up to 3 times in total. `add` is **non-blocking with drop-on-full**, so a
+slow or unreachable database can never stall the sensor's hot path — it drops rows
+and logs the count instead.
 
 ```mermaid
 flowchart LR
@@ -603,18 +604,20 @@ protocol's return, so the session is held until then. The sensor ended a session
 only if the reason is its own handler's error: a handler that fails because the
 peer had already gone reports the peer's reason instead.
 
-On shutdown the sensor disconnects its peers with `client quitting` and stops
-the p2p server, and keeps recording drops until every connection has finished
-and every session has its drop event. The whole shutdown, including stopping
-the server, shares one 5s budget before the database closes, so buffered rows
-are flushed within a container stop's grace period; a second interrupt cuts it
-short. Sessions the sensor ended this way are written as ended by the sensor
-with reason `sensor stopped`; a peer that leaves on its own during shutdown
-keeps its reason. The drop event carries only the reason's text, so a peer that
-itself sends `client quitting` during shutdown is recorded as `sensor stopped`
-too. Anything still unresolved is then written before the database closes: a
-message the sensor rejected keeps its error; otherwise as `sensor stopped` if it
-ended during shutdown, from the protocol's own error, or `no drop event`.
+On shutdown the sensor disconnects its peers with `client quitting` and stops the
+p2p server, and keeps recording drops until every connection has finished and
+every session has its drop event. The whole shutdown, including stopping the
+server, shares one 5s budget before the database closes, so with a healthy
+database buffered rows are flushed within a container stop's grace period; a
+second interrupt cuts that 5s peer shutdown short, but not the final database
+flush (see [The sensor's own identity](#the-sensors-own-identity)). Sessions the
+sensor ended this way are written as ended by the sensor with reason `sensor
+stopped`; a peer that leaves on its own during shutdown keeps its reason. The drop
+event carries only the reason's text, so a peer that itself sends `client
+quitting` during shutdown is recorded as `sensor stopped` too. Anything still
+unresolved is then written before the database closes: a message the sensor
+rejected keeps its error; otherwise as `sensor stopped` if it ended during
+shutdown, from the protocol's own error, or `no drop event`.
 
 Sessions open when the sensor crashes or is killed are never written; their
 traffic up to the last flush is in `peer_messages`.
@@ -632,12 +635,51 @@ first-seen time; the first-seen rollups keep no `node_id` and cannot be filtered
 afterwards. With `--write-sensor` (off by default) each sensor writes its own
 node ID, enode URL, polycli version and network ID to `sensors` at startup, on
 every `--peer-snapshot-interval` and when it shuts down, so other sensors' rows
-can be filtered out with `node_id NOT IN (SELECT node_id FROM sensors)`.
+can be filtered out by node ID:
 
-The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it
-with `FINAL` for one row per identity with its latest `seen_at`, which doubles as
-when that sensor last ran. It is not a history of runs: a restart with the same
-key replaces the row, so `started_at` is only the latest run's start.
+```sql
+node_id NOT IN (SELECT node_id FROM sensors)
+```
+
+Sensors of other networks connect too, but fail the status exchange, so they
+only appear in `peers` snapshots taken during it, and in `peers_current` built
+from them. Each network's database lists only its own sensors, so for those
+tables the filter has to read every network's `sensors` table:
+
+```sql
+node_id NOT IN (SELECT node_id FROM <network_a>.sensors
+                UNION ALL SELECT node_id FROM <network_b>.sensors)
+```
+
+The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it with
+`FINAL` for one row per identity with its latest `seen_at`, which is when that
+sensor last queued a row that reached the database; rows dropped during a database
+outage leave it older than the sensor's last write. It is not a history of runs: a
+restart with the same key replaces the row, so `started_at` is only the latest
+run's start. To list sensors, group by `sensor_id` with `argMax(..., seen_at)`: a
+sensor whose key changed has a row per node ID. The `NOT IN` filters above only
+need the set of node IDs, so they need no `FINAL`.
+
+On SIGINT or SIGTERM the sensor queues a shutdown row as soon as shutdown
+finishes, within the 5s shutdown budget above. It goes out in the next periodic
+flush, or at the latest when the database closes; with a healthy ClickHouse that
+lands within a container stop's grace period. If inserts are failing, each flush
+makes up to 3 attempts, and the shutdown row can wait behind a flush that is
+already retrying, so it can take about twice one flush. How long an attempt takes
+depends on the failure: a refused connection fails at once; an unreachable host
+fails at the dial timeout (5s per host in the DSN by default, or its
+`dial_timeout`), and so does a server that accepts connections but never completes
+the handshake, about 15s per flush with one host; only an already-open pooled
+connection that hangs mid-insert holds an attempt for the full 30s, up to 90s per
+flush. Docker's default 10s stop grace period is shorter than all but the first
+case. A grace period that ends first loses the shutdown row, and a second
+interrupt does not cut the final flush short: only a signal the sensor does not
+handle stops it. SIGKILL, an OOM kill, a signal the sensor does not handle (such
+as SIGHUP or SIGQUIT) or a panic outside the main goroutine writes no shutdown row
+at all, and also loses rows still waiting in the batcher (flushed every
+`--clickhouse-flush-interval`); a panic in the main goroutine after startup still
+runs the shutdown. In those cases `seen_at` can be more than one
+`--peer-snapshot-interval` before the sensor stopped.
 
 A row lost to a database outage is replaced by the next snapshot. The URL
 follows the address NAT discovers after startup, so the startup row can hold a
@@ -645,8 +687,15 @@ local address; read the URL with `FINAL` or `argMax(url, seen_at)`, not `any`.
 The shutdown row keeps the URL from the last snapshot, since the p2p server has
 stopped by then.
 
-The table is kept forever, so a sensor whose key changes stays excluded from
-older data under its previous node ID.
+The table is kept forever, so a node ID that has written a row stays excluded even
+if its sensor stops refreshing it (restarted with the same key but without
+`--write-sensor`, or a long outage), and a sensor whose key changes stays excluded
+from older data under its previous node ID. A sensor run without `--key` or
+`--key-file`, or whose `--key-file` is on storage that does not survive a restart,
+gets a new node ID on every run. With `--write-sensor` that is a new row per run;
+without it, the new node ID is never excluded. A missing `--key-file` on
+persistent storage is created with a new key, which later runs load, so the node
+ID changes only once.
 
 ### Write volume
 

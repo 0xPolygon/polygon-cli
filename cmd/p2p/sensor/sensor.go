@@ -397,11 +397,12 @@ var SensorCmd = &cobra.Command{
 			}
 		}
 
-		// Runs before the database closes. The whole shutdown shares one
-		// peerShutdownTimeout budget, so the database still has time to flush
-		// within a container stop's grace period; a second interrupt cuts it
-		// short. The command's context is already cancelled here, so the
-		// shutdown context keeps its values but not its cancellation.
+		// Runs before the database closes. The whole peer shutdown shares one
+		// peerShutdownTimeout budget, so a healthy database still has time to
+		// flush within a container stop's grace period; a second interrupt cuts
+		// the peer shutdown short, but not the database flush that follows. The
+		// command's context is already cancelled here, so the shutdown context
+		// keeps its values but not its cancellation.
 		defer func() {
 			sctx, stopSignals := signal.NotifyContext(context.WithoutCancel(ctx), syscall.SIGINT, syscall.SIGTERM)
 			defer stopSignals()

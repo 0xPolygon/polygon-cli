@@ -39,9 +39,11 @@ const (
 	// pendingBlocks, so the sensor's own backfill check is unaffected.
 	DefaultClickHouseFlushInterval = 5 * time.Second
 	chFlushTimeout                 = 30 * time.Second
-	// chMaxFlushAttempts bounds retries of a failed batch insert. Each retry is
-	// immediate with a fresh connection, recovering from stale-connection and
-	// transient errors without delaying shutdown.
+	// chMaxFlushAttempts bounds attempts at a failed batch insert. Each retry
+	// is immediate and takes the next pooled (or a new) connection, so it can
+	// recover from a stale connection or a transient error, though several
+	// stale pooled connections can use up every attempt. Each attempt can take
+	// up to chFlushTimeout, so one flush can take up to 90s.
 	chMaxFlushAttempts = 3
 	chBlockBatch       = 5000
 	chBlockBodyBatch   = 5000
