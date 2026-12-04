@@ -16,7 +16,7 @@ import (
 	_ "net/http/pprof"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/forkid"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/event"
 	ethp2p "github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/dnsdisc"
@@ -88,8 +88,8 @@ type (
 		RPC                              string
 		GenesisHash                      string
 		ForkID                           []byte
-		NextForkID                       []byte
-		NextForkBlock                    uint64
+		ForkBlocks                       []uint
+		ForkTimes                        []uint
 		DialRatio                        int
 		NAT                              string
 		DiscoveryDNS                     string
@@ -108,6 +108,7 @@ type (
 		staticNodes  []*enode.Node
 		trustedNodes []*enode.Node
 		privateKey   *ecdsa.PrivateKey
+		forks        p2p.ForkSchedule
 		nat          nat.Interface
 	}
 )
@@ -161,17 +162,11 @@ var SensorCmd = &cobra.Command{
 			return errors.New("network ID must be greater than zero")
 		}
 
-		if len(inputSensorParams.ForkID) != 4 {
-			return fmt.Errorf("fork ID must be 4 bytes, got %d", len(inputSensorParams.ForkID))
+		inputSensorParams.forks, err = newForkSchedule(inputSensorParams, cmd.Flags().Changed("fork-id"))
+		if err != nil {
+			return err
 		}
-		if cmd.Flags().Changed("next-fork-id") {
-			if len(inputSensorParams.NextForkID) != 4 {
-				return fmt.Errorf("next fork ID must be 4 bytes, got %d", len(inputSensorParams.NextForkID))
-			}
-			if inputSensorParams.NextForkBlock == 0 {
-				return errors.New("next fork block must be greater than zero")
-			}
-		}
+		log.Info().Str("fork_ids", inputSensorParams.forks.String()).Msg("Accepting peers on these fork IDs")
 
 		inputSensorParams.privateKey, err = p2p.ParsePrivateKey(inputSensorParams.KeyFile, inputSensorParams.PrivateKey)
 		if err != nil {
@@ -315,8 +310,7 @@ var SensorCmd = &cobra.Command{
 			SensorID:                   inputSensorParams.SensorID,
 			NetworkID:                  inputSensorParams.NetworkID,
 			Conns:                      conns,
-			ForkID:                     forkid.ID{Hash: [4]byte(inputSensorParams.ForkID), Next: inputSensorParams.NextForkBlock},
-			NextForkHash:               nextForkHash(),
+			Forks:                      inputSensorParams.forks,
 			RequestsCache:              inputSensorParams.RequestsCache,
 			ParentsCache:               inputSensorParams.ParentsCache,
 			ShouldBroadcastTx:          inputSensorParams.ShouldBroadcastTx,
@@ -623,14 +617,37 @@ func discoverPeers(server *ethp2p.Server) {
 		Msg("Finished DNS discovery")
 }
 
-// nextForkHash returns the --next-fork-id hash, or nil when no next fork is
-// configured.
-func nextForkHash() *[4]byte {
-	if len(inputSensorParams.NextForkID) == 0 {
-		return nil
+// newForkSchedule builds the sensor's fork schedule. With --fork-blocks or
+// --fork-times it is derived from --genesis-hash and those forks, and an
+// explicitly set --fork-id must be one of its fork IDs, which catches a wrong
+// genesis hash or fork list. Without them, --fork-id is the only fork ID.
+func newForkSchedule(params sensorParams, forkIDSet bool) (p2p.ForkSchedule, error) {
+	if len(params.ForkID) != 4 {
+		return p2p.ForkSchedule{}, fmt.Errorf("fork ID must be 4 bytes, got %d", len(params.ForkID))
 	}
-	hash := [4]byte(inputSensorParams.NextForkID)
-	return &hash
+	forkID := [4]byte(params.ForkID)
+	if len(params.ForkBlocks) == 0 && len(params.ForkTimes) == 0 {
+		return p2p.StaticForkSchedule(forkID), nil
+	}
+
+	genesis, err := hexutil.Decode(params.GenesisHash)
+	if err != nil || len(genesis) != common.HashLength {
+		return p2p.ForkSchedule{}, fmt.Errorf("genesis hash must be 32 hex encoded bytes: %q", params.GenesisHash)
+	}
+	forks := p2p.NewForkSchedule(common.BytesToHash(genesis), toUint64s(params.ForkBlocks), toUint64s(params.ForkTimes))
+	if forkIDSet && !forks.Knows(forkID) {
+		return p2p.ForkSchedule{}, fmt.Errorf(
+			"fork ID %x is not in the fork schedule (%s); check --genesis-hash, --fork-blocks and --fork-times", forkID, forks)
+	}
+	return forks, nil
+}
+
+func toUint64s(values []uint) []uint64 {
+	out := make([]uint64, len(values))
+	for i, v := range values {
+		out[i] = uint64(v)
+	}
+	return out
 }
 
 // getLatestBlock will get the latest block from an RPC provider.
@@ -781,11 +798,11 @@ intrinsic gas, fees); rejected transactions are still cached and written to the 
 	f.DurationVar(&inputSensorParams.ProxyRPCTimeout, "proxy-rpc-timeout", 30*time.Second, "timeout for proxied RPC requests")
 	f.StringVar(&inputSensorParams.GenesisHash, "genesis-hash", "0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b", "genesis block hash")
 	f.BytesHexVar(&inputSensorParams.ForkID, "fork-id", []byte{34, 213, 35, 178}, "hex encoded fork ID (omit 0x)")
-	f.BytesHexVar(&inputSensorParams.NextForkID, "next-fork-id", nil,
-		"hex encoded fork ID from --next-fork-block on (omit 0x); peers on it are accepted too")
-	f.Uint64Var(&inputSensorParams.NextForkBlock, "next-fork-block", 0,
-		"block number of the next scheduled fork, advertised as the fork ID's next field")
-	SensorCmd.MarkFlagsRequiredTogether("next-fork-id", "next-fork-block")
+	f.UintSliceVar(&inputSensorParams.ForkBlocks, "fork-blocks", nil,
+		"comma separated activation blocks of every fork in the chain's fork ID, including scheduled ones; "+
+			"with --genesis-hash the sensor derives its fork ID from them (see Fork IDs)")
+	f.UintSliceVar(&inputSensorParams.ForkTimes, "fork-times", nil,
+		"comma separated activation timestamps of every time-based fork after genesis, including scheduled ones (see --fork-blocks)")
 	f.IntVar(&inputSensorParams.DialRatio, "dial-ratio", 0,
 		`ratio of inbound to dialed connections (dial ratio of 2 allows 1/2 of connections to be dialed, setting to 0 defaults to 3)`)
 	f.StringVar(&inputSensorParams.NAT, "nat", "any", "NAT port mapping mechanism (any|none|upnp|pmp|pmp:<IP>|extip:<IP>)")

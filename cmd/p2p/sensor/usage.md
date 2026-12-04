@@ -155,26 +155,38 @@ separately by `sensor_tx_decode_errors`.
 
 ## Fork IDs
 
-The sensor only accepts peers whose fork ID hash equals `--fork-id`, and
-advertises that hash in its own status handshake. A hard fork changes the fork
-ID at its activation block: upgraded nodes switch to the new hash and, under
-EIP-2124, reject a peer that still advertises the old one with no next fork.
-Connections opened before the fork survive it, since the fork ID is only checked
-in the handshake, so a sensor left on the old hash keeps working until it
-restarts and then only reaches nodes that never upgraded.
+Peers exchange EIP-2124 fork IDs in the status handshake: a checksum of the
+genesis hash and every fork activated so far, plus the next scheduled fork. A
+hard fork changes the fork ID at its activation block, and an upgraded node
+then rejects a peer that still advertises the old one with no next fork.
+Connections opened before a fork survive it, since the fork ID is only checked
+in the handshake, so a sensor with a fixed fork ID keeps working until it
+restarts after the fork. From then on it only reaches nodes that never
+upgraded.
 
-To cross a scheduled fork without a restart, set both:
+With `--fork-id` alone the sensor advertises that fork ID with no next fork and
+only accepts peers on it, so it has to be changed at every fork.
 
-- `--next-fork-block`: the fork's activation block, advertised as the fork ID's
-  next field. Upgraded nodes accept the current hash with the right next field
-  both before and after the fork.
-- `--next-fork-id`: the fork ID hash from that block on. Peers advertising it
-  are accepted alongside `--fork-id`.
+With `--fork-blocks` (and `--fork-times` for forks activated by timestamp), the
+sensor derives its fork IDs from `--genesis-hash` and the forks, as a node does
+from its chain config:
 
-After the fork, move `--fork-id` to the new hash and drop both flags at the
-next convenient restart. A fork ID is the CRC32 checksum of the genesis hash
-and every fork block or timestamp up to the head; the client release that
-schedules a fork usually publishes both hashes.
+- It advertises the fork ID for its current head, including the next scheduled
+  fork, so it moves to the new fork ID when the head passes the fork, with no
+  restart or config change.
+- It accepts peers on any fork ID in the schedule, including nodes that never
+  upgraded past a fork.
+- If `--fork-id` is also set, it must be one of the schedule's fork IDs, which
+  catches a wrong genesis hash or fork list at startup.
+- A peer on the sensor's own fork ID that expects a different next fork is
+  logged as a warning, which catches a wrong scheduled fork before it
+  activates.
+
+List every fork that changes the fork ID, including ones scheduled but not yet
+active. Forks at block 0 and repeated blocks are ignored, as nodes do. The list
+is the fork blocks in the client's chain config that it includes in the fork ID;
+the sensor logs the fork IDs it accepts at startup, so check them against the
+fork IDs the client release publishes.
 
 ## Examples
 
@@ -193,6 +205,7 @@ polycli p2p sensor nodes.json \
   --write-tx-events=true \
   --genesis-hash "0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b" \
   --fork-id "22d523b2" \
+  --fork-blocks "3395000,14750000,23850000,50523000,54876000,73440256,98803800" \
   --rpc "https://polygon-rpc.com" \
   --discovery-dns "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@pos.polygon-peers.io" \
   --pprof \
@@ -216,6 +229,7 @@ polycli p2p sensor amoy-nodes.json \
   --write-tx-events=true \
   --genesis-hash "0x7202b2b53c5a0836e773e319d18922cc756dd67432f9a1f65352b61f4406c697" \
   --fork-id "dbfe071c" \
+  --fork-blocks "73100,5423600,22765056,54483500" \
   --rpc "https://rpc-amoy.polygon.technology" \
   --discovery-dns "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@amoy.polygon-peers.io" \
   --pprof \
