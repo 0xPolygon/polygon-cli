@@ -5,7 +5,6 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 
 	"github.com/0xPolygon/polygon-cli/cmd/abi"
 	"github.com/0xPolygon/polygon-cli/cmd/cdk"
@@ -67,32 +66,7 @@ func Execute() {
 }
 
 func init() {
-	cobra.OnInitialize(initConfig)
 	rootCmd = NewPolycliCommand()
-}
-
-// initConfig reads in config file and ENV variables if set.
-func initConfig() {
-	if cfgFile != "" {
-		// Use config file from the flag.
-		viper.SetConfigFile(cfgFile)
-	} else {
-		// Find home directory.
-		home, err := os.UserHomeDir()
-		cobra.CheckErr(err)
-
-		// Search config in home directory with name ".polygon-cli" (without extension).
-		viper.AddConfigPath(home)
-		viper.SetConfigType("yaml")
-		viper.SetConfigName(".polygon-cli")
-	}
-
-	viper.AutomaticEnv() // read in environment variables that match
-
-	// If a config file is found, read it in.
-	if err := viper.ReadInConfig(); err == nil {
-		fmt.Fprintln(os.Stderr, "Using config file:", viper.ConfigFileUsed())
-	}
 }
 
 // NewPolycliCommand creates the `polycli` command.
@@ -103,7 +77,14 @@ func NewPolycliCommand() *cobra.Command {
 		Short: "A Swiss Army knife of blockchain tools.",
 		Long:  "Polycli is a collection of tools that are meant to be useful while building, testing, and running blockchain applications.",
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			if err := flag.ApplyConfig(cmd, viper.GetViper()); err != nil {
+			cfg, err := flag.LoadConfig(cfgFile)
+			if err != nil {
+				return err
+			}
+			if cfg != nil {
+				fmt.Fprintln(os.Stderr, "Using config file:", cfg.Path())
+			}
+			if err := flag.ApplyConfig(cmd, cfg); err != nil {
 				return err
 			}
 			verbosity, err := util.ParseVerbosity(verbosityInput)

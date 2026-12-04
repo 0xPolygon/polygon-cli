@@ -123,26 +123,29 @@ as keys:
 ```yaml
 p2p:
   sensor:
-    sensor-id: "sensor"
+    sensor-id: sensor
     network-id: 137
-    fork-id: "22d523b2"
+    fork-id: 22d523b2
     bootnodes:
-      - "enode://..."
-    verbosity: "debug"
+      - enode://...
+    verbosity: debug
 ```
 
-- A flag given on the command line overrides the file, and the file overrides
-  the flag's default.
+- A flag given on the command line overrides the file. A flag that falls back
+  to an environment variable, such as `--rpc-url` to `ETH_RPC_URL`, prefers the
+  environment over the file. Otherwise the file overrides the flag's default.
+- Values are used exactly as written, as if given on the command line, so
+  `fork-id: 01000000` and `sensor-id: 007` are not read as numbers.
 - Lists set list flags such as `--bootnodes` to exactly their items.
 - Inherited flags such as `--verbosity` and `--pretty-logs` can be set in a
   command's section.
+- A command's section can also hold its subcommands' sections, so one file can
+  configure `loadtest` and `loadtest uniswapv3`.
 - An unknown key in a command's section is an error, so a typo stops the
-  command. Other sections and top-level keys are ignored.
-- Quote hex values such as fork IDs and keys: YAML reads some unquoted hex,
-  such as `1e123456`, as a number.
-- The file does not read environment variables. A flag that falls back to
-  one, such as `--rpc-url` to `ETH_RPC_URL`, keeps the environment value over
-  the file.
+  command. Other sections are ignored.
+- A `--config` file that does not exist, and a config file that is not valid
+  YAML, are errors.
+- The file does not read environment variables.
 
 ## Testing
 

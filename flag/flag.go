@@ -87,15 +87,18 @@ func getValue(cmd *cobra.Command, flagName, envVarName string, required bool) (s
 		return "", fmt.Errorf("flag %q not found", flagName)
 	}
 
-	// Priority: flag > env var > default
+	// Priority: command line > env var > config file > default
 	value := flag.DefValue
+	if flag.Changed && setFromConfig(flag) {
+		value = flag.Value.String()
+	}
 
 	envVarValue := os.Getenv(envVarName)
 	if envVarValue != "" {
 		value = envVarValue
 	}
 
-	if flag.Changed {
+	if flag.Changed && !setFromConfig(flag) {
 		value = flag.Value.String()
 	}
 
