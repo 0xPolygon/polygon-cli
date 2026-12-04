@@ -43,6 +43,7 @@ import (
 	"github.com/0xPolygon/polygon-cli/cmd/version"
 	"github.com/0xPolygon/polygon-cli/cmd/wallet"
 	"github.com/0xPolygon/polygon-cli/cmd/wrapcontract"
+	"github.com/0xPolygon/polygon-cli/flag"
 	"github.com/0xPolygon/polygon-cli/util"
 )
 
@@ -102,6 +103,9 @@ func NewPolycliCommand() *cobra.Command {
 		Short: "A Swiss Army knife of blockchain tools.",
 		Long:  "Polycli is a collection of tools that are meant to be useful while building, testing, and running blockchain applications.",
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if err := flag.ApplyConfig(cmd, viper.GetViper()); err != nil {
+				return err
+			}
 			verbosity, err := util.ParseVerbosity(verbosityInput)
 			if err != nil {
 				return err

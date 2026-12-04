@@ -124,8 +124,8 @@ The tool supports configuration via:
 
 - CLI flags (highest priority)
 - Environment variables
-- Config file (`~/.polygon-cli.yaml`)
-- Viper is used for configuration management
+- Config file (`--config`, default `~/.polygon-cli.yaml`): each command reads the section named by its command path (e.g. `p2p.sensor`), with flag names as keys; `flag.ApplyConfig` sets unchanged flags from it in the root `PersistentPreRunE`, and unknown keys are errors
+- Viper is used to load the config file. The config file does not read environment variables; the flags with an environment fallback (`--rpc-url`/`ETH_RPC_URL`, `--private-key`/`PRIVATE_KEY`) keep the environment value over the file
 
 ## Logging
 
