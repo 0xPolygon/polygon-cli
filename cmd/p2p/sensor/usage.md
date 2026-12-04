@@ -153,6 +153,29 @@ Two metrics track what is being dropped: `sensor_broadcast_txs_validated`
 Transactions that fail to decode at all never reach validation and are counted
 separately by `sensor_tx_decode_errors`.
 
+## Fork IDs
+
+The sensor only accepts peers whose fork ID hash equals `--fork-id`, and
+advertises that hash in its own status handshake. A hard fork changes the fork
+ID at its activation block: upgraded nodes switch to the new hash and, under
+EIP-2124, reject a peer that still advertises the old one with no next fork.
+Connections opened before the fork survive it, since the fork ID is only checked
+in the handshake, so a sensor left on the old hash keeps working until it
+restarts and then only reaches nodes that never upgraded.
+
+To cross a scheduled fork without a restart, set both:
+
+- `--next-fork-block`: the fork's activation block, advertised as the fork ID's
+  next field. Upgraded nodes accept the current hash with the right next field
+  both before and after the fork.
+- `--next-fork-id`: the fork ID hash from that block on. Peers advertising it
+  are accepted alongside `--fork-id`.
+
+After the fork, move `--fork-id` to the new hash and drop both flags at the
+next convenient restart. A fork ID is the CRC32 checksum of the genesis hash
+and every fork block or timestamp up to the head; the client release that
+schedules a fork usually publishes both hashes.
+
 ## Examples
 
 ### Mainnet
@@ -192,7 +215,7 @@ polycli p2p sensor amoy-nodes.json \
   --write-txs=true \
   --write-tx-events=true \
   --genesis-hash "0x7202b2b53c5a0836e773e319d18922cc756dd67432f9a1f65352b61f4406c697" \
-  --fork-id "8b7e4175" \
+  --fork-id "dbfe071c" \
   --rpc "https://rpc-amoy.polygon.technology" \
   --discovery-dns "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@amoy.polygon-peers.io" \
   --pprof \

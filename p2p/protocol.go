@@ -121,7 +121,17 @@ type EthProtocolOptions struct {
 	SensorID    string
 	NetworkID   uint64
 	Conns       *Conns
-	ForkID      forkid.ID
+
+	// ForkID is advertised in the status handshake. Set its Next field to the
+	// block of the next scheduled fork: under EIP-2124 an upgraded peer accepts
+	// the current hash with the right Next both before and after that fork, so
+	// the sensor keeps its peers across it.
+	ForkID forkid.ID
+
+	// NextForkHash, when set, is the fork ID hash from block ForkID.Next on.
+	// Peers advertising it are accepted alongside ForkID.Hash, since upgraded
+	// peers switch to it once the fork activates.
+	NextForkHash *[4]byte
 
 	// Cache configurations
 	RequestsCache ds.LRUOptions
@@ -132,6 +142,12 @@ type EthProtocolOptions struct {
 	ShouldBroadcastTxHashes    bool
 	ShouldBroadcastBlocks      bool
 	ShouldBroadcastBlockHashes bool
+}
+
+// acceptsForkHash reports whether a peer advertising hash is on the sensor's
+// fork: the current one, or the next one once NextForkHash is set.
+func (o EthProtocolOptions) acceptsForkHash(hash [4]byte) bool {
+	return hash == o.ForkID.Hash || (o.NextForkHash != nil && hash == *o.NextForkHash)
 }
 
 // NewEthProtocol creates the new eth protocol. This will handle writing the
@@ -288,7 +304,7 @@ func (c *conn) statusExchange(version uint, opts EthProtocolOptions) error {
 			LatestBlockHash: head.Block.Hash(),
 		}
 
-		return c.statusExchange69(&status)
+		return c.statusExchange69(&status, opts)
 	}
 
 	status := StatusPacket68{
@@ -300,11 +316,11 @@ func (c *conn) statusExchange(version uint, opts EthProtocolOptions) error {
 		TD:              head.TD,
 	}
 
-	return c.statusExchange68(&status)
+	return c.statusExchange68(&status, opts)
 }
 
 // statusExchange68 will exchange status message for ETH68 and below.
-func (c *conn) statusExchange68(packet *StatusPacket68) error {
+func (c *conn) statusExchange68(packet *StatusPacket68, opts EthProtocolOptions) error {
 	errc := make(chan error, 2)
 
 	go func() {
@@ -313,7 +329,7 @@ func (c *conn) statusExchange68(packet *StatusPacket68) error {
 	}()
 
 	go func() {
-		errc <- c.readStatus68(packet)
+		errc <- c.readStatus68(packet, opts)
 	}()
 
 	timeout := time.NewTimer(5 * time.Second)
@@ -334,7 +350,7 @@ func (c *conn) statusExchange68(packet *StatusPacket68) error {
 }
 
 // statusExchange69 will exchange status message for ETH69.
-func (c *conn) statusExchange69(packet *BorStatusPacket69) error {
+func (c *conn) statusExchange69(packet *BorStatusPacket69, opts EthProtocolOptions) error {
 	errc := make(chan error, 2)
 
 	go func() {
@@ -343,7 +359,7 @@ func (c *conn) statusExchange69(packet *BorStatusPacket69) error {
 	}()
 
 	go func() {
-		errc <- c.readStatus69(packet)
+		errc <- c.readStatus69(packet, opts)
 	}()
 
 	timeout := time.NewTimer(5 * time.Second)
@@ -377,7 +393,7 @@ func (c *conn) countMsgSent(messageName string, count float64) {
 	c.messages.IncrementSent(messageName, int64(count))
 }
 
-func (c *conn) readStatus68(packet *StatusPacket68) error {
+func (c *conn) readStatus68(packet *StatusPacket68, opts EthProtocolOptions) error {
 	msg, err := c.rw.ReadMsg()
 	if err != nil {
 		return err
@@ -399,7 +415,7 @@ func (c *conn) readStatus68(packet *StatusPacket68) error {
 	if status.Genesis != packet.Genesis {
 		return fmt.Errorf("genesis mismatch: %v (!= %v)", status.Genesis, packet.Genesis)
 	}
-	if status.ForkID.Hash != packet.ForkID.Hash {
+	if !opts.acceptsForkHash(status.ForkID.Hash) {
 		return fmt.Errorf("fork ID mismatch: %v (!= %v)", status.ForkID, packet.ForkID)
 	}
 
@@ -411,7 +427,7 @@ func (c *conn) readStatus68(packet *StatusPacket68) error {
 	return nil
 }
 
-func (c *conn) readStatus69(packet *BorStatusPacket69) error {
+func (c *conn) readStatus69(packet *BorStatusPacket69, opts EthProtocolOptions) error {
 	msg, err := c.rw.ReadMsg()
 	if err != nil {
 		return err
@@ -433,7 +449,7 @@ func (c *conn) readStatus69(packet *BorStatusPacket69) error {
 	if status.Genesis != packet.Genesis {
 		return fmt.Errorf("genesis mismatch: %v (!= %v)", status.Genesis, packet.Genesis)
 	}
-	if status.ForkID.Hash != packet.ForkID.Hash {
+	if !opts.acceptsForkHash(status.ForkID.Hash) {
 		return fmt.Errorf("fork ID mismatch: %v (!= %v)", status.ForkID, packet.ForkID)
 	}
 

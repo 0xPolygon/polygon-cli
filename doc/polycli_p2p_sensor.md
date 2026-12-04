@@ -174,6 +174,29 @@ Two metrics track what is being dropped: `sensor_broadcast_txs_validated`
 Transactions that fail to decode at all never reach validation and are counted
 separately by `sensor_tx_decode_errors`.
 
+## Fork IDs
+
+The sensor only accepts peers whose fork ID hash equals `--fork-id`, and
+advertises that hash in its own status handshake. A hard fork changes the fork
+ID at its activation block: upgraded nodes switch to the new hash and, under
+EIP-2124, reject a peer that still advertises the old one with no next fork.
+Connections opened before the fork survive it, since the fork ID is only checked
+in the handshake, so a sensor left on the old hash keeps working until it
+restarts and then only reaches nodes that never upgraded.
+
+To cross a scheduled fork without a restart, set both:
+
+- `--next-fork-block`: the fork's activation block, advertised as the fork ID's
+  next field. Upgraded nodes accept the current hash with the right next field
+  both before and after the fork.
+- `--next-fork-id`: the fork ID hash from that block on. Peers advertising it
+  are accepted alongside `--fork-id`.
+
+After the fork, move `--fork-id` to the new hash and drop both flags at the
+next convenient restart. A fork ID is the CRC32 checksum of the genesis hash
+and every fork block or timestamp up to the head; the client release that
+schedules a fork usually publishes both hashes.
+
 ## Examples
 
 ### Mainnet
@@ -213,7 +236,7 @@ polycli p2p sensor amoy-nodes.json \
   --write-txs=true \
   --write-tx-events=true \
   --genesis-hash "0x7202b2b53c5a0836e773e319d18922cc756dd67432f9a1f65352b61f4406c697" \
-  --fork-id "8b7e4175" \
+  --fork-id "dbfe071c" \
   --rpc "https://rpc-amoy.polygon.technology" \
   --discovery-dns "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@amoy.polygon-peers.io" \
   --pprof \
@@ -271,6 +294,8 @@ polycli p2p sensor amoy-nodes.json \
       --max-txs int                          maximum transactions to cache for serving to peers (0 for no limit) (default 32768)
       --nat string                           NAT port mapping mechanism (any|none|upnp|pmp|pmp:<IP>|extip:<IP>) (default "any")
   -n, --network-id uint                      filter discovered nodes by this network ID
+      --next-fork-block uint                 block number of the next scheduled fork, advertised as the fork ID's next field
+      --next-fork-id bytesHex                hex encoded fork ID from --next-fork-block on (omit 0x); peers on it are accepted too
       --no-discovery                         disable P2P peer discovery
       --parents-cache-ttl duration           time to live for parent hash cache entries (0 for no expiration) (default 5m0s)
       --peer-messages-interval duration      how often to write per-peer message counts (requires --write-peer-messages);
