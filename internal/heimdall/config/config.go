@@ -17,6 +17,8 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/cobra"
+
+	"github.com/0xPolygon/polygon-cli/flag"
 )
 
 // Exit codes mirror cast conventions (see requirements §2.1).
@@ -134,6 +136,18 @@ func (f *Flags) Register(cmd *cobra.Command) {
 	p.BoolVar(&f.NoColor, "no-color", false, "disable color output")
 	p.BoolVar(&f.Raw, "raw", false, "preserve raw bytes (no 0x-hex normalization)")
 	p.StringVar(&f.ConfigPath, "heimdall-config", "", "path to heimdall config TOML (default ~/.polycli/heimdall.toml)")
+
+	// Keep the environment above polycli's config file, and a network chosen
+	// on the command line above a network from the file.
+	flag.MarkConfigEnv(p, EnvNetwork, "network", "mainnet", "amoy")
+	flag.MarkConfigEnv(p, EnvRESTURL, "rest-url")
+	flag.MarkConfigEnv(p, EnvRPCURL, "rpc-url")
+	flag.MarkConfigEnv(p, EnvChainID, "chain-id")
+	flag.MarkConfigEnv(p, EnvDenom, "denom")
+	flag.MarkConfigEnv(p, EnvTimeout, "timeout")
+	flag.MarkConfigEnv(p, EnvRPCHeaders, "rpc-headers")
+	flag.MarkConfigEnv(p, EnvNoColor, "color", "no-color")
+	flag.MarkConfigExclusive(p, "network", "mainnet", "amoy")
 }
 
 // Resolve assembles the final Config by layering, in order: built-in

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -23,9 +24,21 @@ const (
 	// given.
 	DefaultConfigFile = ".polygon-cli.yaml"
 
-	// fromConfigAnnotation marks a flag that ApplyConfig set from the config
-	// file, so getValue can still prefer the flag's environment variable.
-	fromConfigAnnotation = "polycli_from_config"
+	// configEnvAnnotation names the environment variable a flag falls back
+	// to. The config file leaves the flag alone while that variable is set.
+	configEnvAnnotation = "polycli_config_env"
+	// configExclusiveAnnotation lists groups of flags of which at most one
+	// applies, in the same space-separated form as cobra's mutually exclusive
+	// groups.
+	configExclusiveAnnotation = "polycli_config_exclusive"
+	// cobraExclusiveAnnotation is where cobra records the groups passed to
+	// MarkFlagsMutuallyExclusive.
+	cobraExclusiveAnnotation = "cobra_annotation_mutually_exclusive"
+	// mergeKey is YAML's merge key.
+	mergeKey = "<<"
+	// extensionPrefix marks keys that are ignored, so they can hold values
+	// shared through YAML anchors, as in Compose files.
+	extensionPrefix = "x-"
 )
 
 // Config is a parsed config file. Values keep the exact text written in the
@@ -65,7 +78,10 @@ func LoadConfig(path string) (*Config, error) {
 	if len(doc.Content) == 0 {
 		return &Config{path: path}, nil
 	}
-	root := doc.Content[0]
+	root := resolve(doc.Content[0])
+	if isNull(root) {
+		return &Config{path: path}, nil
+	}
 	if root.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("config file %s must be a map of command names to settings", path)
 	}
@@ -77,111 +93,247 @@ func (c *Config) Path() string {
 	return c.path
 }
 
-// ConfigSection returns the config file key path that holds cmd's settings:
-// the command path without the root command, joined by dots. For example,
-// `polycli p2p sensor` reads the `p2p.sensor` section. The root command has no
-// section.
-func ConfigSection(cmd *cobra.Command) string {
-	return strings.Join(sectionPath(cmd), ".")
-}
-
-func sectionPath(cmd *cobra.Command) []string {
-	path := strings.Fields(cmd.CommandPath())
-	if len(path) <= 1 {
-		return nil
+// SkipsConfig reports whether cmd runs without the config file: help and
+// shell completion, which should keep working with a broken config file.
+func SkipsConfig(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		switch c.Name() {
+		case "help", "completion", cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
+			return true
+		}
 	}
-	return path[1:]
+	return false
 }
 
-// ApplyConfig sets cmd's flags from its section of the config file. A flag
-// given on the command line keeps its value. A flag read through GetRPCURL or
-// GetPrivateKey still prefers its environment variable over the file. So the
-// precedence is command line, then environment, then config file, then the
-// flag's default.
+// MarkConfigEnv records that the named flags fall back to the environment
+// variable env, so the config file leaves them alone while it is set and the
+// environment keeps precedence over the file.
+func MarkConfigEnv(flags *pflag.FlagSet, env string, names ...string) {
+	for _, name := range names {
+		_ = flags.SetAnnotation(name, configEnvAnnotation, []string{env})
+	}
+}
+
+// MarkConfigExclusive records that at most one of the named flags applies, as
+// with mutually exclusive flags that a command checks itself. The config file
+// leaves them all alone when one is given on the command line. Groups passed
+// to cobra's MarkFlagsMutuallyExclusive are handled the same way.
+func MarkConfigExclusive(flags *pflag.FlagSet, names ...string) {
+	group := strings.Join(names, " ")
+	for _, name := range names {
+		f := flags.Lookup(name)
+		if f == nil {
+			continue
+		}
+		_ = flags.SetAnnotation(name, configExclusiveAnnotation, append(f.Annotations[configExclusiveAnnotation], group))
+	}
+}
+
+// ConfigSection returns the config file key path that holds cmd's own
+// settings: the command path without the root command, joined by dots. For
+// example, `polycli p2p sensor` reads the `p2p.sensor` section. The root
+// command's settings are the top-level keys.
+func ConfigSection(cmd *cobra.Command) string {
+	path := strings.Fields(cmd.CommandPath())
+	return strings.Join(path[1:], ".")
+}
+
+// ApplyConfig sets cmd's flags from the config file. It reads the top level,
+// then each section on cmd's path (`p2p`, then `p2p.sensor`), so a section can
+// set its command's persistent flags for every subcommand, and a deeper
+// section wins.
 //
-// Keys are flag names without the leading dashes. A key naming one of cmd's
-// subcommands, with a map as its value, is that subcommand's section and is
-// skipped. Any other key that is not one of cmd's flags is an error, so a typo
-// is not silently ignored.
+// Values from the file replace the flags' defaults: they are not marked as
+// given on the command line. So the command line wins, and so does a flag's
+// environment variable, read through GetRPCURL, GetPrivateKey or declared with
+// MarkConfigEnv. A value is also skipped when another flag of its mutually
+// exclusive group was given on the command line. A required flag set from the
+// file counts as given.
+//
+// Every key on the path must be a flag of that section's command or a
+// subcommand's section, so a typo stops the command. Keys starting with "x-"
+// are ignored, so they can hold values shared through YAML anchors. Duplicate
+// keys are errors, and YAML aliases and merge keys are resolved.
 func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 	if cfg == nil || cfg.root == nil {
 		return nil
 	}
-	path := sectionPath(cmd)
-	if len(path) == 0 {
-		return nil
-	}
-	section := ConfigSection(cmd)
 
+	var chain []*cobra.Command
+	for c := cmd; c != nil; c = c.Parent() {
+		chain = append([]*cobra.Command{c}, chain...)
+	}
+
+	values := map[string]*yaml.Node{}
+	sections := map[string]string{}
 	node := cfg.root
-	for _, name := range path {
-		node = mappingValue(node, name)
-		if node == nil {
-			return nil
+	var unknown []string
+	for i, c := range chain {
+		section := ConfigSection(c)
+		if i > 0 {
+			entries, err := mapEntries(node, ConfigSection(chain[i-1]))
+			if err != nil {
+				return err
+			}
+			node = entries[c.Name()]
+			if node == nil || isNull(node) {
+				break
+			}
+			if node.Kind != yaml.MappingNode {
+				return fmt.Errorf("config section %q must be a map of flag names to values", section)
+			}
 		}
-		if node.Kind != yaml.MappingNode {
-			return fmt.Errorf("config section %q must be a map of flag names to values", section)
+		entries, err := mapEntries(node, section)
+		if err != nil {
+			return err
+		}
+
+		subcommands := map[string]bool{}
+		for _, sub := range c.Commands() {
+			subcommands[sub.Name()] = true
+		}
+		for _, key := range sortedKeys(entries) {
+			value := entries[key]
+			if strings.HasPrefix(key, extensionPrefix) {
+				continue
+			}
+			if subcommands[key] && (value.Kind == yaml.MappingNode || isNull(value)) {
+				continue
+			}
+			if key == ConfigFlag || (c.LocalFlags().Lookup(key) == nil && c.InheritedFlags().Lookup(key) == nil) {
+				unknown = append(unknown, qualified(section, key))
+				continue
+			}
+			if cmd.Flags().Lookup(key) == nil {
+				continue
+			}
+			values[key] = value
+			sections[key] = section
 		}
 	}
-
-	subcommands := map[string]bool{}
-	for _, sub := range cmd.Commands() {
-		subcommands[sub.Name()] = true
+	if len(unknown) > 0 {
+		return fmt.Errorf("config file %s has unknown keys: %s", cfg.path, strings.Join(unknown, ", "))
 	}
 
 	flags := cmd.Flags()
-	var unknown []string
-	for i := 0; i+1 < len(node.Content); i += 2 {
-		key, value := node.Content[i].Value, node.Content[i+1]
-		if subcommands[key] && value.Kind == yaml.MappingNode {
-			continue
-		}
+	for _, key := range sortedKeys(values) {
 		f := flags.Lookup(key)
-		if f == nil || key == ConfigFlag {
-			unknown = append(unknown, key)
+		if f.Changed || envSet(f) || exclusiveFlagChanged(flags, f) {
 			continue
 		}
-		if f.Changed {
-			continue
+		if err := setFlag(flags, f, values[key]); err != nil {
+			return fmt.Errorf("config %s: %w", qualified(sections[key], key), err)
 		}
-		if err := setFlag(flags, f, value); err != nil {
-			return fmt.Errorf("config %s.%s: %w", section, key, err)
-		}
-		if f.Annotations == nil {
-			f.Annotations = map[string][]string{}
-		}
-		f.Annotations[fromConfigAnnotation] = []string{"true"}
-	}
-	if len(unknown) > 0 {
-		return fmt.Errorf("config section %q has unknown keys: %s", section, strings.Join(unknown, ", "))
 	}
 	return nil
 }
 
-// setFromConfig reports whether ApplyConfig set f from the config file.
-func setFromConfig(f *pflag.Flag) bool {
-	_, ok := f.Annotations[fromConfigAnnotation]
-	return ok
+func qualified(section, key string) string {
+	if section == "" {
+		return key
+	}
+	return section + "." + key
 }
 
-func mappingValue(node *yaml.Node, key string) *yaml.Node {
+func envSet(f *pflag.Flag) bool {
+	env := f.Annotations[configEnvAnnotation]
+	return len(env) > 0 && os.Getenv(env[0]) != ""
+}
+
+func exclusiveFlagChanged(flags *pflag.FlagSet, f *pflag.Flag) bool {
+	groups := append(append([]string{}, f.Annotations[cobraExclusiveAnnotation]...), f.Annotations[configExclusiveAnnotation]...)
+	for _, group := range groups {
+		for _, name := range strings.Fields(group) {
+			if other := flags.Lookup(name); other != nil && other != f && other.Changed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mapEntries returns a mapping node's keys and values, with aliases resolved
+// and merge keys applied: keys written in the map win over merged ones. A null
+// node has no entries. Duplicate keys are errors.
+func mapEntries(node *yaml.Node, section string) (map[string]*yaml.Node, error) {
+	node = resolve(node)
+	if isNull(node) {
+		return map[string]*yaml.Node{}, nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("config section %q must be a map", section)
+	}
+	entries := map[string]*yaml.Node{}
+	var merged []*yaml.Node
 	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Value == key {
-			return node.Content[i+1]
+		key, value := node.Content[i].Value, resolve(node.Content[i+1])
+		if key == mergeKey {
+			if value.Kind == yaml.SequenceNode {
+				for _, item := range value.Content {
+					merged = append(merged, resolve(item))
+				}
+			} else {
+				merged = append(merged, value)
+			}
+			continue
+		}
+		if _, ok := entries[key]; ok {
+			return nil, fmt.Errorf("config file has %q twice in %s", key, sectionName(section))
+		}
+		entries[key] = value
+	}
+	for _, m := range merged {
+		mergedEntries, err := mapEntries(m, section)
+		if err != nil {
+			return nil, err
+		}
+		for key, value := range mergedEntries {
+			if _, ok := entries[key]; !ok {
+				entries[key] = value
+			}
 		}
 	}
-	return nil
+	return entries, nil
 }
 
-// setFlag sets f from a config value through the flag set, as the command
-// line would. A list sets a slice flag to exactly its items.
+func sectionName(section string) string {
+	if section == "" {
+		return "the top level"
+	}
+	return fmt.Sprintf("section %q", section)
+}
+
+func resolve(node *yaml.Node) *yaml.Node {
+	for node != nil && node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	return node
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// setFlag sets f from a config value. A list sets a slice flag to exactly its
+// items. Values replace the flag's default without marking it as given on the
+// command line, except for required flags, which must count as given.
 func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
+	set := f.Value.Set
+	if required := f.Annotations[cobra.BashCompOneRequiredFlag]; len(required) > 0 && required[0] == "true" {
+		set = func(text string) error { return flags.Set(f.Name, text) }
+	}
+
 	switch value.Kind {
 	case yaml.ScalarNode:
 		if isNull(value) {
 			return errors.New("has no value")
 		}
-		return flags.Set(f.Name, value.Value)
+		return set(value.Value)
 	case yaml.SequenceNode:
 		if _, ok := f.Value.(pflag.SliceValue); !ok {
 			return fmt.Errorf("is a list, but --%s takes a single value", f.Name)
@@ -190,6 +342,7 @@ func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 			return errors.New("is an empty list; remove the key to keep the default")
 		}
 		for _, item := range value.Content {
+			item = resolve(item)
 			if item.Kind != yaml.ScalarNode || isNull(item) {
 				return errors.New("list items must be values")
 			}
@@ -197,7 +350,7 @@ func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 			if f.Value.Type() == "stringSlice" {
 				text = csvField(text)
 			}
-			if err := flags.Set(f.Name, text); err != nil {
+			if err := set(text); err != nil {
 				return err
 			}
 		}
@@ -208,7 +361,7 @@ func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 }
 
 func isNull(node *yaml.Node) bool {
-	return node.Tag == "!!null"
+	return node == nil || (node.Kind == yaml.ScalarNode && node.Tag == "!!null")
 }
 
 // csvField quotes s as a single CSV field, since a string slice flag splits

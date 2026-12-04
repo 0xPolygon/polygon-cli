@@ -124,8 +124,8 @@ The tool supports configuration via:
 
 - CLI flags (highest priority)
 - Environment variables
-- Config file (`--config`, default `~/.polygon-cli.yaml`): each command reads the section named by its command path (e.g. `p2p.sensor`), with flag names as keys. `flag.LoadConfig` parses it as YAML nodes, keeping each value's text as written, and `flag.ApplyConfig` sets unchanged flags from it in the root `PersistentPreRunE`. Unknown keys, a missing `--config` file and invalid YAML are errors
-- Config values sit below the environment for flags read through `flag.GetRPCURL`/`flag.GetPrivateKey` (`ETH_RPC_URL`, `PRIVATE_KEY`); the config file itself never reads environment variables
+- Config file (`--config`, default `~/.polygon-cli.yaml`): top-level keys apply to every command, then each section on the command path (e.g. `p2p`, then `p2p.sensor`), with flag names as keys. `flag.LoadConfig` parses it as YAML nodes, keeping each value's text as written, and `flag.ApplyConfig` runs in the root `PersistentPreRunE`. Values replace flag defaults without marking flags changed (required flags excepted), so `cmd.Flags().Changed` and `Visit` still mean "given on the command line". Unknown keys, duplicate keys, a missing `--config` file and invalid YAML are errors; keys starting with `x-` are ignored
+- When adding a flag that falls back to an environment variable outside `flag.GetRPCURL`/`flag.GetPrivateKey`, call `flag.MarkConfigEnv` so the environment keeps precedence over the config file. When a command checks mutually exclusive flags itself rather than with `MarkFlagsMutuallyExclusive`, call `flag.MarkConfigExclusive` so a flag given on the command line replaces its group's config values (see `internal/heimdall/config`)
 
 ## Logging
 

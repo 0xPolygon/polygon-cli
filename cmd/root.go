@@ -77,15 +77,17 @@ func NewPolycliCommand() *cobra.Command {
 		Short: "A Swiss Army knife of blockchain tools.",
 		Long:  "Polycli is a collection of tools that are meant to be useful while building, testing, and running blockchain applications.",
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := flag.LoadConfig(cfgFile)
-			if err != nil {
-				return err
-			}
-			if cfg != nil {
-				fmt.Fprintln(os.Stderr, "Using config file:", cfg.Path())
-			}
-			if err := flag.ApplyConfig(cmd, cfg); err != nil {
-				return err
+			if !flag.SkipsConfig(cmd) {
+				cfg, err := flag.LoadConfig(cfgFile)
+				if err != nil {
+					return err
+				}
+				if cfg != nil {
+					fmt.Fprintln(os.Stderr, "Using config file:", cfg.Path())
+				}
+				if err := flag.ApplyConfig(cmd, cfg); err != nil {
+					return err
+				}
 			}
 			verbosity, err := util.ParseVerbosity(verbosityInput)
 			if err != nil {

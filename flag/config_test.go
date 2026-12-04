@@ -9,11 +9,12 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 )
 
 type testSettings struct {
 	verbosity string
+	network   string
+	runs      int
 	sensorID  string
 	rpc       string
 	port      int
@@ -22,16 +23,23 @@ type testSettings struct {
 	nodes     []string
 	writeTxs  bool
 	ttl       time.Duration
-	runs      int
+	keyFile   string
+	key       string
+	chain     string
+	mainnet   bool
 }
 
 // newTestCommand builds `polycli p2p sensor`, with the root hook applying cfg,
-// and returns the settings its flags write to.
+// and returns the settings its flags write to. p2p has a persistent --network
+// and a local --runs.
 func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	s := &testSettings{}
 	root := &cobra.Command{
 		Use: "polycli",
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if SkipsConfig(cmd) {
+				return nil
+			}
 			return ApplyConfig(cmd, cfg)
 		},
 	}
@@ -39,7 +47,9 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	root.PersistentFlags().StringVar(&s.verbosity, "verbosity", "info", "log level")
 
 	p2p := &cobra.Command{Use: "p2p", RunE: func(*cobra.Command, []string) error { return nil }}
+	p2p.PersistentFlags().StringVar(&s.network, "network", "mainnet", "network")
 	p2p.Flags().IntVar(&s.runs, "runs", 1, "runs")
+
 	sensor := &cobra.Command{Use: "sensor", RunE: func(*cobra.Command, []string) error { return nil }}
 	f := sensor.Flags()
 	f.StringVar(&s.sensorID, "sensor-id", "", "sensor ID")
@@ -50,10 +60,17 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	f.StringSliceVar(&s.nodes, "bootnodes", []string{"default"}, "bootnodes")
 	f.BoolVar(&s.writeTxs, "write-txs", true, "write txs")
 	f.DurationVar(&s.ttl, "ttl", time.Hour, "ttl")
+	f.StringVar(&s.keyFile, "key-file", "", "key file")
+	f.StringVar(&s.key, "key", "", "key")
+	sensor.MarkFlagsMutuallyExclusive("key-file", "key")
+	f.StringVar(&s.chain, "chain", "", "chain")
+	f.BoolVar(&s.mainnet, "mainnet", false, "mainnet shortcut")
+	MarkConfigExclusive(f, "chain", "mainnet")
+	MarkConfigEnv(f, "TEST_SENSOR_CHAIN", "chain")
 	_ = sensor.MarkFlagRequired("sensor-id")
 
 	p2p.AddCommand(sensor)
-	root.AddCommand(p2p)
+	root.AddCommand(p2p, &cobra.Command{Use: "loadtest"})
 	root.SetOut(new(bytes.Buffer))
 	root.SetErr(new(bytes.Buffer))
 	return root, s
@@ -89,8 +106,17 @@ func run(t *testing.T, yaml string, args ...string) (*testSettings, error) {
 	return runCommand(t, yaml, append([]string{"p2p", "sensor"}, args...)...)
 }
 
+func mustRun(t *testing.T, yaml string, args ...string) *testSettings {
+	t.Helper()
+	s, err := run(t, yaml, args...)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return s
+}
+
 func TestApplyConfigSetsFlagsFromTheCommandSection(t *testing.T) {
-	s, err := run(t, `
+	s := mustRun(t, `
 p2p:
   sensor:
     sensor-id: from-config
@@ -105,9 +131,6 @@ p2p:
     ttl: 10m
     verbosity: debug
 `)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
 	if s.sensorID != "from-config" || s.rpc != "https://config" || s.port != 30399 {
 		t.Errorf("scalars: got %q %q %d", s.sensorID, s.rpc, s.port)
 	}
@@ -129,16 +152,7 @@ p2p:
 }
 
 func TestApplyConfigKeepsTheTextAsWritten(t *testing.T) {
-	s, err := run(t, `
-p2p:
-  sensor:
-    sensor-id: 007
-    rpc: 2024-01-01
-    fork-id: 01000000
-`)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s := mustRun(t, "p2p:\n  sensor:\n    sensor-id: 007\n    rpc: 2024-01-01\n    fork-id: 01000000\n")
 	if s.sensorID != "007" || s.rpc != "2024-01-01" {
 		t.Errorf("sensor-id = %q, rpc = %q, want the text as written", s.sensorID, s.rpc)
 	}
@@ -148,16 +162,13 @@ p2p:
 }
 
 func TestApplyConfigCommandLineWins(t *testing.T) {
-	s, err := run(t, `
+	s := mustRun(t, `
 p2p:
   sensor:
     sensor-id: from-config
     rpc: https://config
     fork-blocks: [1, 2]
 `, "--rpc", "https://flag", "--fork-blocks", "7")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
 	if s.rpc != "https://flag" || len(s.blocks) != 1 || s.blocks[0] != 7 {
 		t.Errorf("command line should win: rpc %q, fork-blocks %v", s.rpc, s.blocks)
 	}
@@ -166,59 +177,144 @@ p2p:
 	}
 }
 
-func TestApplyConfigListFlagsAreVisited(t *testing.T) {
-	root, _ := newTestCommand(loadConfig(t, "p2p:\n  sensor:\n    sensor-id: x\n    fork-blocks: [1, 2]\n"))
-	var visited []string
+func TestApplyConfigValuesAreDefaultsNotCommandLine(t *testing.T) {
+	root, _ := newTestCommand(loadConfig(t, "p2p:\n  sensor:\n    sensor-id: x\n    rpc: https://config\n    fork-blocks: [1, 2]\n"))
 	sensor, _, err := root.Find([]string{"p2p", "sensor"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	var changed []string
 	sensor.RunE = func(cmd *cobra.Command, _ []string) error {
-		cmd.Flags().Visit(func(f *pflag.Flag) { visited = append(visited, f.Name) })
+		for _, name := range []string{"sensor-id", "rpc", "fork-blocks"} {
+			if cmd.Flags().Changed(name) {
+				changed = append(changed, name)
+			}
+		}
 		return nil
 	}
 	root.SetArgs([]string{"p2p", "sensor"})
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(visited, ","); !strings.Contains(got, "fork-blocks") || !strings.Contains(got, "sensor-id") {
-		t.Errorf("visited flags %q, want fork-blocks and sensor-id", got)
+	if got := strings.Join(changed, ","); got != "sensor-id" {
+		t.Errorf("changed flags %q, want only the required sensor-id", got)
 	}
 }
 
-func TestApplyConfigParentAndSubcommandShareAFile(t *testing.T) {
+func TestApplyConfigMutuallyExclusiveFlags(t *testing.T) {
+	s := mustRun(t, "p2p:\n  sensor:\n    sensor-id: x\n    key-file: /keys/a\n    chain: amoy\n", "--key", "0xabc", "--mainnet")
+	if s.key != "0xabc" || s.keyFile != "" {
+		t.Errorf("key = %q, key-file = %q: the command line flag should replace its group's config value", s.key, s.keyFile)
+	}
+	if !s.mainnet || s.chain != "" {
+		t.Errorf("mainnet = %v, chain = %q: a MarkConfigExclusive group should work the same", s.mainnet, s.chain)
+	}
+	s = mustRun(t, "p2p:\n  sensor:\n    sensor-id: x\n    key-file: /keys/a\n")
+	if s.keyFile != "/keys/a" {
+		t.Errorf("key-file = %q without --key, want the config value", s.keyFile)
+	}
+}
+
+func TestApplyConfigMarkConfigEnv(t *testing.T) {
+	yaml := "p2p:\n  sensor:\n    sensor-id: x\n    chain: from-config\n"
+	if s := mustRun(t, yaml); s.chain != "from-config" {
+		t.Errorf("chain = %q, want the config value", s.chain)
+	}
+	t.Setenv("TEST_SENSOR_CHAIN", "from-env")
+	if s := mustRun(t, yaml); s.chain != "" {
+		t.Errorf("chain = %q with its environment variable set, want the flag left for the environment", s.chain)
+	}
+}
+
+func TestApplyConfigParentSections(t *testing.T) {
 	yaml := `
+verbosity: warn
 p2p:
   runs: 3
+  network: amoy
   sensor:
     sensor-id: x
 `
+	s := mustRun(t, yaml)
+	if s.network != "amoy" || s.verbosity != "warn" {
+		t.Errorf("network = %q, verbosity = %q: parent and top-level sections should apply to subcommands", s.network, s.verbosity)
+	}
+	if s.runs != 1 {
+		t.Errorf("runs = %d: p2p's local flag should not apply to p2p sensor", s.runs)
+	}
+
 	root, s := newTestCommand(loadConfig(t, yaml))
 	root.SetArgs([]string{"p2p"})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("parent command: %v", err)
 	}
 	if s.runs != 3 {
-		t.Errorf("runs = %d, want 3", s.runs)
+		t.Errorf("runs = %d running p2p, want 3", s.runs)
 	}
-	if _, err := run(t, yaml); err != nil {
-		t.Fatalf("subcommand: %v", err)
+
+	s = mustRun(t, "p2p:\n  network: amoy\n  sensor:\n    sensor-id: x\n    network: devnet\n")
+	if s.network != "devnet" {
+		t.Errorf("network = %q, want the deeper section to win", s.network)
 	}
 }
 
 func TestApplyConfigIgnoresOtherSectionsAndEnvironment(t *testing.T) {
 	t.Setenv("P2P", "1.2.3")
 	t.Setenv("SENSOR", "x")
-	s, err := run(t, `
-rpc: https://top-level
-loadtest:
-  rpc: https://loadtest
-`, "--sensor-id", "x")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s := mustRun(t, "loadtest:\n  rpc: https://loadtest\n", "--sensor-id", "x")
 	if s.rpc != "https://default" {
 		t.Errorf("rpc = %q, want the default", s.rpc)
+	}
+}
+
+func TestApplyConfigYAMLFeatures(t *testing.T) {
+	s := mustRun(t, `
+x-defaults: &defaults
+  rpc: https://shared
+  port: 1
+x-id: &id from-alias
+p2p:
+  sensor:
+    <<: *defaults
+    port: 2
+    sensor-id: *id
+`[1:])
+	if s.rpc != "https://shared" || s.port != 2 || s.sensorID != "from-alias" {
+		t.Errorf("rpc = %q, port = %d, sensor-id = %q: merge keys, explicit keys over merged ones, and aliases", s.rpc, s.port, s.sensorID)
+	}
+	if s, err := run(t, "p2p:\n  sensor:\n    # sensor-id: a\n", "--sensor-id", "x"); err != nil || s.rpc != "https://default" {
+		t.Errorf("a section with every key commented out should be empty, got %v", err)
+	}
+}
+
+func TestApplyConfigErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{"required flag missing", "p2p:\n  sensor:\n    rpc: https://config\n", `required flag(s) "sensor-id" not set`},
+		{"unknown key", "p2p:\n  sensor:\n    sensor-id: x\n    fork-block: 5\n    rcp: y\n", "unknown keys: p2p.sensor.fork-block, p2p.sensor.rcp"},
+		{"misspelt section", "p2p:\n  senor:\n    sensor-id: x\n", "unknown keys: p2p.senor"},
+		{"unknown top-level key", "p2pp:\n  sensor: {}\n", "unknown keys: p2pp"},
+		{"config key", "p2p:\n  sensor:\n    sensor-id: x\n    config: other.yaml\n", "unknown keys: p2p.sensor.config"},
+		{"duplicate key", "p2p:\n  sensor:\n    sensor-id: a\n    sensor-id: b\n", `"sensor-id" twice in section "p2p.sensor"`},
+		{"duplicate section", "p2p:\n  sensor:\n    sensor-id: a\np2p:\n  sensor:\n    port: 1\n", `"p2p" twice in the top level`},
+		{"map value", "p2p:\n  sensor:\n    sensor-id: x\n    rpc:\n      url: y\n", "config p2p.sensor.rpc: must be a value or a list, not a map"},
+		{"list for a single value", "p2p:\n  sensor:\n    sensor-id: x\n    port: [1, 2]\n", "takes a single value"},
+		{"bad value", "p2p:\n  sensor:\n    sensor-id: x\n    port: abc\n", "config p2p.sensor.port"},
+		{"null value", "p2p:\n  sensor:\n    sensor-id: x\n    rpc:\n", "config p2p.sensor.rpc: has no value"},
+		{"null list item", "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: [enode://a, ~]\n", "list items must be values"},
+		{"empty list", "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: []\n", "is an empty list"},
+		{"section is not a map", "p2p:\n  sensor: 5\n", `config section "p2p.sensor" must be a map`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := run(t, tt.yaml)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -232,7 +328,7 @@ func TestApplyConfigEnvironmentFallbacks(t *testing.T) {
 		}
 		cmd := &cobra.Command{Use: name, RunE: func(*cobra.Command, []string) error { return nil }}
 		cmd.Flags().String(RPCURL, DefaultRPCURL, "RPC URL")
-		root.AddCommand(cmd)
+		root.AddCommand(cmd, &cobra.Command{Use: map[string]string{"tool": "other", "other": "tool"}[name]})
 		root.SetArgs(append([]string{name}, args...))
 		if err := root.Execute(); err != nil {
 			t.Fatal(err)
@@ -257,30 +353,23 @@ func TestApplyConfigEnvironmentFallbacks(t *testing.T) {
 	}
 }
 
-func TestApplyConfigErrors(t *testing.T) {
-	tests := []struct {
-		name    string
-		yaml    string
-		wantErr string
-	}{
-		{"required flag missing", "p2p:\n  sensor:\n    rpc: https://config\n", `required flag(s) "sensor-id" not set`},
-		{"unknown key", "p2p:\n  sensor:\n    sensor-id: x\n    fork-block: 5\n    rcp: y\n", `config section "p2p.sensor" has unknown keys: fork-block, rcp`},
-		{"config key", "p2p:\n  sensor:\n    sensor-id: x\n    config: other.yaml\n", "unknown keys: config"},
-		{"map value", "p2p:\n  sensor:\n    sensor-id: x\n    rpc:\n      url: y\n", "config p2p.sensor.rpc: must be a value or a list, not a map"},
-		{"list for a single value", "p2p:\n  sensor:\n    sensor-id: x\n    port: [1, 2]\n", "takes a single value"},
-		{"bad value", "p2p:\n  sensor:\n    sensor-id: x\n    port: abc\n", "config p2p.sensor.port"},
-		{"null value", "p2p:\n  sensor:\n    sensor-id: x\n    rpc:\n", "config p2p.sensor.rpc: has no value"},
-		{"null list item", "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: [enode://a, ~]\n", "list items must be values"},
-		{"empty list", "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: []\n", "is an empty list"},
-		{"section is not a map", "p2p:\n  sensor: 5\n", `config section "p2p.sensor" must be a map`},
+func TestSkipsConfig(t *testing.T) {
+	root, _ := newTestCommand(nil)
+	root.InitDefaultHelpCmd()
+	root.InitDefaultCompletionCmd()
+	root.AddCommand(&cobra.Command{Use: cobra.ShellCompRequestCmd})
+	for _, args := range [][]string{{"help"}, {"completion", "bash"}, {cobra.ShellCompRequestCmd}} {
+		cmd, _, err := root.Find(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !SkipsConfig(cmd) {
+			t.Errorf("%v should skip the config file", args)
+		}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := run(t, tt.yaml)
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
-			}
-		})
+	sensor, _, _ := root.Find([]string{"p2p", "sensor"})
+	if SkipsConfig(sensor) {
+		t.Error("p2p sensor should read the config file")
 	}
 }
 
@@ -294,8 +383,10 @@ func TestLoadConfig(t *testing.T) {
 	if _, err := LoadConfig(writeConfig(t, "- a\n- b\n")); err == nil {
 		t.Error("a file that is not a map should be an error")
 	}
-	if cfg, err := LoadConfig(writeConfig(t, "")); err != nil || cfg == nil {
-		t.Errorf("an empty file should load, got %v, %v", cfg, err)
+	for _, yaml := range []string{"", "# only a comment\n"} {
+		if cfg, err := LoadConfig(writeConfig(t, yaml)); err != nil || cfg == nil {
+			t.Errorf("file %q should load, got %v, %v", yaml, cfg, err)
+		}
 	}
 
 	home := t.TempDir()
@@ -321,6 +412,6 @@ func TestConfigSection(t *testing.T) {
 		t.Errorf("ConfigSection = %q, want p2p.sensor", got)
 	}
 	if got := ConfigSection(root); got != "" {
-		t.Errorf("root section = %q, want none", got)
+		t.Errorf("root section = %q, want the top level", got)
 	}
 }
