@@ -504,6 +504,43 @@ func TestNextReverseNonceOrderReusableNonce(t *testing.T) {
 	}
 }
 
+func TestNextReusableNonceKeepsCounter(t *testing.T) {
+	addr := common.HexToAddress("0x1")
+
+	acc := &Account{address: addr, nonce: 10, ready: true}
+	ap := newTestAccountPool(acc)
+
+	ctx := context.Background()
+
+	// Hand out nonces 10 and 11; the counter now sits at 12.
+	for _, want := range []uint64{10, 11} {
+		got, err := ap.Next(ctx)
+		if err != nil {
+			t.Fatalf("Next() returned error: %v", err)
+		}
+		if got.Nonce() != want {
+			t.Fatalf("nonce = %d, want %d", got.Nonce(), want)
+		}
+	}
+
+	// Simulate a failed send of nonce 10: it goes back as reusable and must be
+	// handed out next without rewinding the counter, otherwise 11 would be
+	// sent a second time.
+	if err := ap.AddReusableNonce(ctx, addr, 10); err != nil {
+		t.Fatalf("AddReusableNonce returned error: %v", err)
+	}
+
+	for _, want := range []uint64{10, 12, 13} {
+		got, err := ap.Next(ctx)
+		if err != nil {
+			t.Fatalf("Next() returned error: %v", err)
+		}
+		if got.Nonce() != want {
+			t.Errorf("nonce = %d, want %d", got.Nonce(), want)
+		}
+	}
+}
+
 func TestFastForwardNonceUnknownAccount(t *testing.T) {
 	ap := newTestAccountPool()
 
