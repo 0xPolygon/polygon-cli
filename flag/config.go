@@ -31,9 +31,16 @@ const (
 	// applies, in the same space-separated form as cobra's mutually exclusive
 	// groups.
 	configExclusiveAnnotation = "polycli_config_exclusive"
+	// configSetAnnotation marks a flag whose value came from the config file.
+	configSetAnnotation = "polycli_config_set"
 	// cobraExclusiveAnnotation is where cobra records the groups passed to
 	// MarkFlagsMutuallyExclusive.
 	cobraExclusiveAnnotation = "cobra_annotation_mutually_exclusive"
+	// cobraOneRequiredAnnotation and cobraRequiredTogetherAnnotation are where
+	// cobra records the groups passed to MarkFlagsOneRequired and
+	// MarkFlagsRequiredTogether. Cobra checks them with Changed.
+	cobraOneRequiredAnnotation      = "cobra_annotation_one_required"
+	cobraRequiredTogetherAnnotation = "cobra_annotation_required_if_others_set"
 	// mergeKey is YAML's merge key.
 	mergeKey = "<<"
 	// extensionPrefix marks keys that are ignored, so they can hold values
@@ -129,6 +136,17 @@ func MarkConfigExclusive(flags *pflag.FlagSet, names ...string) {
 	}
 }
 
+// IsSet reports whether the named flag was given on the command line or set
+// from the config file. Use it instead of Changed or Visit to tell whether the
+// user chose a flag's value.
+func IsSet(cmd *cobra.Command, name string) bool {
+	f := cmd.Flag(name)
+	if f == nil {
+		return false
+	}
+	return f.Changed || len(f.Annotations[configSetAnnotation]) > 0
+}
+
 // ConfigSection returns the config file key path that holds cmd's own
 // settings: the command path without the root command, joined by dots. For
 // example, `polycli p2p sensor` reads the `p2p.sensor` section. The root
@@ -147,8 +165,10 @@ func ConfigSection(cmd *cobra.Command) string {
 // given on the command line. So the command line wins, and so does a flag's
 // environment variable, read through GetRPCURL, GetPrivateKey or declared with
 // MarkConfigEnv. A value is also skipped when another flag of its mutually
-// exclusive group was given on the command line. A required flag set from the
-// file counts as given.
+// exclusive group was given on the command line, and setting two flags of one
+// group in the file is an error. A required flag, or a flag in a group passed
+// to MarkFlagsOneRequired or MarkFlagsRequiredTogether, set from the file
+// counts as given. IsSet reports a flag set from the file as set.
 //
 // Every key on the path must be a flag of that section's command or a
 // subcommand's section, so a typo stops the command. Keys starting with "x-"
@@ -216,13 +236,45 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 	}
 
 	flags := cmd.Flags()
+	var apply []string
 	for _, key := range sortedKeys(values) {
 		f := flags.Lookup(key)
 		if f.Changed || envSet(f) || exclusiveFlagChanged(flags, f) {
 			continue
 		}
+		apply = append(apply, key)
+	}
+	if err := checkExclusive(flags, apply, sections); err != nil {
+		return fmt.Errorf("config file %s %w", cfg.path, err)
+	}
+	for _, key := range apply {
+		f := flags.Lookup(key)
 		if err := setFlag(flags, f, values[key]); err != nil {
 			return fmt.Errorf("config %s: %w", qualified(sections[key], key), err)
+		}
+		_ = flags.SetAnnotation(f.Name, configSetAnnotation, []string{"true"})
+	}
+	return nil
+}
+
+func exclusiveGroups(f *pflag.Flag) []string {
+	return append(append([]string{}, f.Annotations[cobraExclusiveAnnotation]...), f.Annotations[configExclusiveAnnotation]...)
+}
+
+// checkExclusive returns an error when keys holds two flags of one mutually
+// exclusive group.
+func checkExclusive(flags *pflag.FlagSet, keys []string, sections map[string]string) error {
+	applied := map[string]bool{}
+	for _, key := range keys {
+		applied[key] = true
+	}
+	for _, key := range keys {
+		for _, group := range exclusiveGroups(flags.Lookup(key)) {
+			for _, name := range strings.Fields(group) {
+				if name > key && applied[name] {
+					return fmt.Errorf("sets both %s and %s, which are mutually exclusive", qualified(sections[key], key), qualified(sections[name], name))
+				}
+			}
 		}
 	}
 	return nil
@@ -241,8 +293,7 @@ func envSet(f *pflag.Flag) bool {
 }
 
 func exclusiveFlagChanged(flags *pflag.FlagSet, f *pflag.Flag) bool {
-	groups := append(append([]string{}, f.Annotations[cobraExclusiveAnnotation]...), f.Annotations[configExclusiveAnnotation]...)
-	for _, group := range groups {
+	for _, group := range exclusiveGroups(f) {
 		for _, name := range strings.Fields(group) {
 			if other := flags.Lookup(name); other != nil && other != f && other.Changed {
 				return true
@@ -321,10 +372,11 @@ func sortedKeys[V any](m map[string]V) []string {
 
 // setFlag sets f from a config value. A list sets a slice flag to exactly its
 // items. Values replace the flag's default without marking it as given on the
-// command line, except for required flags, which must count as given.
+// command line, except for flags cobra checks as given: required flags and
+// flags in a one-required or required-together group.
 func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 	set := f.Value.Set
-	if required := f.Annotations[cobra.BashCompOneRequiredFlag]; len(required) > 0 && required[0] == "true" {
+	if mustCountAsGiven(f) {
 		set = func(text string) error { return flags.Set(f.Name, text) }
 	}
 
@@ -358,6 +410,13 @@ func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 	default:
 		return errors.New("must be a value or a list, not a map")
 	}
+}
+
+func mustCountAsGiven(f *pflag.Flag) bool {
+	if required := f.Annotations[cobra.BashCompOneRequiredFlag]; len(required) > 0 && required[0] == "true" {
+		return true
+	}
+	return len(f.Annotations[cobraOneRequiredAnnotation]) > 0 || len(f.Annotations[cobraRequiredTogetherAnnotation]) > 0
 }
 
 func isNull(node *yaml.Node) bool {

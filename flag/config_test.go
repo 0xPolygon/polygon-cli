@@ -69,8 +69,13 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	MarkConfigEnv(f, "TEST_SENSOR_CHAIN", "chain")
 	_ = sensor.MarkFlagRequired("sensor-id")
 
+	fund := &cobra.Command{Use: "fund", RunE: func(*cobra.Command, []string) error { return nil }}
+	fund.Flags().Int("number", 0, "number")
+	fund.Flags().String("seed", "", "seed")
+	fund.MarkFlagsOneRequired("number", "seed")
+
 	p2p.AddCommand(sensor)
-	root.AddCommand(p2p, &cobra.Command{Use: "loadtest"})
+	root.AddCommand(p2p, fund, &cobra.Command{Use: "loadtest"})
 	root.SetOut(new(bytes.Buffer))
 	root.SetErr(new(bytes.Buffer))
 	return root, s
@@ -212,6 +217,54 @@ func TestApplyConfigMutuallyExclusiveFlags(t *testing.T) {
 	s = mustRun(t, "p2p:\n  sensor:\n    sensor-id: x\n    key-file: /keys/a\n")
 	if s.keyFile != "/keys/a" {
 		t.Errorf("key-file = %q without --key, want the config value", s.keyFile)
+	}
+}
+
+func TestApplyConfigExclusiveFlagsBothInTheFile(t *testing.T) {
+	for _, yaml := range []string{
+		"p2p:\n  sensor:\n    sensor-id: x\n    key-file: /keys/a\n    key: 0xabc\n",
+		"p2p:\n  sensor:\n    sensor-id: x\n    chain: amoy\n    mainnet: true\n",
+	} {
+		if _, err := run(t, yaml); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+			t.Errorf("%q: err = %v, want a mutually exclusive error", yaml, err)
+		}
+	}
+	if _, err := run(t, "p2p:\n  sensor:\n    sensor-id: x\n    key-file: /keys/a\n    key: 0xabc\n", "--key", "0xdef"); err != nil {
+		t.Errorf("with --key given, both config values are skipped, got %v", err)
+	}
+}
+
+func TestApplyConfigFillsOneRequiredGroups(t *testing.T) {
+	if _, err := runCommand(t, "", "fund"); err == nil {
+		t.Fatal("fund ran without any flag of its one-required group")
+	}
+	if _, err := runCommand(t, "fund:\n  number: 2\n", "fund"); err != nil {
+		t.Errorf("fund with number from the config file: %v", err)
+	}
+}
+
+func TestIsSet(t *testing.T) {
+	root, _ := newTestCommand(loadConfig(t, "verbosity: debug\np2p:\n  sensor:\n    sensor-id: x\n    rpc: https://config\n"))
+	sensor, _, err := root.Find([]string{"p2p", "sensor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	sensor.RunE = func(cmd *cobra.Command, _ []string) error {
+		for _, name := range []string{"verbosity", "sensor-id", "rpc", "port", "ttl", "missing"} {
+			got[name] = IsSet(cmd, name)
+		}
+		return nil
+	}
+	root.SetArgs([]string{"p2p", "sensor", "--port", "1"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"verbosity": true, "sensor-id": true, "rpc": true, "port": true, "ttl": false, "missing": false}
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("IsSet(%s) = %v, want %v", name, got[name], w)
+		}
 	}
 }
 

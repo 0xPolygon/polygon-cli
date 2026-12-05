@@ -137,10 +137,11 @@ p2p:
   line wins, and so does a flag's environment variable, such as `ETH_RPC_URL`
   for `--rpc-url` or `HEIMDALL_REST_URL` for `heimdall --rest-url`.
 - A value is skipped when another flag of its mutually exclusive group, such as
-  `--key` for `--key-file`, is given on the command line.
+  `--key` for `--key-file`, is given on the command line. Setting two flags of
+  one such group in the file is an error.
 - A command reads the top level, then each section on its path, so `loadtest:`
   can set `--rpc-url` for `loadtest uniswapv3`. A deeper section wins.
-- Values are used exactly as written, as if given on the command line, so
+- Values are read as the text written, not converted to YAML types, so
   `fork-id: 01000000` and `sensor-id: 007` are not read as numbers.
 - Lists set list flags such as `--bootnodes` to exactly their items.
 - YAML anchors, aliases and `<<` merge keys work. Keys starting with `x-` are

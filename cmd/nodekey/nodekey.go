@@ -21,7 +21,6 @@ import (
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 )
 
 // libp2p (substrate/avail) - https://github.com/libp2p/specs/blob/master/peer-ids/peer-ids.md
@@ -143,16 +142,10 @@ var NodekeyCmd = &cobra.Command{
 }
 
 func validateNodeKeyFlags(cmd *cobra.Command, invalidFlags []string) error {
-	invalidFlagName := ""
-	cmd.Flags().Visit(func(f *pflag.Flag) {
-		for _, i := range invalidFlags {
-			if f.Name == i {
-				invalidFlagName = i
-			}
+	for _, name := range invalidFlags {
+		if flag.IsSet(cmd, name) {
+			return fmt.Errorf("the flag %s is not valid with the %s protocol", name, inputNodeKeyProtocol)
 		}
-	})
-	if invalidFlagName != "" {
-		return fmt.Errorf("the flag %s is not valid with the %s protocol", invalidFlagName, inputNodeKeyProtocol)
 	}
 	return nil
 }

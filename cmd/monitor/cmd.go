@@ -64,8 +64,7 @@ var MonitorCmd = &cobra.Command{
 		}
 
 		// By default, hide logs from `polycli monitor`.
-		verbosityFlag := cmd.Flag("verbosity")
-		if verbosityFlag != nil && !verbosityFlag.Changed {
+		if !flag.IsSet(cmd, "verbosity") {
 			util.SetLogLevel(util.Silent)
 		}
 
