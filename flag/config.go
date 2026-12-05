@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -244,13 +245,16 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 		}
 		apply = append(apply, key)
 	}
-	if err := checkExclusive(flags, apply, sections); err != nil {
+	if err := checkExclusive(flags, apply, values, sections); err != nil {
 		return fmt.Errorf("config file %s %w", cfg.path, err)
 	}
 	for _, key := range apply {
 		f := flags.Lookup(key)
 		if err := setFlag(flags, f, values[key]); err != nil {
 			return fmt.Errorf("config %s: %w", qualified(sections[key], key), err)
+		}
+		if f.Deprecated != "" && !mustCountAsGiven(f) {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Flag --%s has been deprecated, %s\n", f.Name, f.Deprecated)
 		}
 		_ = flags.SetAnnotation(f.Name, configSetAnnotation, []string{"true"})
 	}
@@ -262,13 +266,17 @@ func exclusiveGroups(f *pflag.Flag) []string {
 }
 
 // checkExclusive returns an error when keys holds two flags of one mutually
-// exclusive group.
-func checkExclusive(flags *pflag.FlagSet, keys []string, sections map[string]string) error {
+// exclusive group. A bool flag set to false doesn't count, as it chooses
+// nothing.
+func checkExclusive(flags *pflag.FlagSet, keys []string, values map[string]*yaml.Node, sections map[string]string) error {
 	applied := map[string]bool{}
 	for _, key := range keys {
-		applied[key] = true
+		applied[key] = !isFalseBool(flags.Lookup(key), values[key])
 	}
 	for _, key := range keys {
+		if !applied[key] {
+			continue
+		}
 		for _, group := range exclusiveGroups(flags.Lookup(key)) {
 			for _, name := range strings.Fields(group) {
 				if name > key && applied[name] {
@@ -417,6 +425,14 @@ func mustCountAsGiven(f *pflag.Flag) bool {
 		return true
 	}
 	return len(f.Annotations[cobraOneRequiredAnnotation]) > 0 || len(f.Annotations[cobraRequiredTogetherAnnotation]) > 0
+}
+
+func isFalseBool(f *pflag.Flag, value *yaml.Node) bool {
+	if f.Value.Type() != "bool" || value.Kind != yaml.ScalarNode {
+		return false
+	}
+	b, err := strconv.ParseBool(value.Value)
+	return err == nil && !b
 }
 
 func isNull(node *yaml.Node) bool {

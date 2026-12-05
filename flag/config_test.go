@@ -63,6 +63,8 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	f.StringVar(&s.keyFile, "key-file", "", "key file")
 	f.StringVar(&s.key, "key", "", "key")
 	sensor.MarkFlagsMutuallyExclusive("key-file", "key")
+	f.Duration("old-ttl", 0, "old ttl")
+	_ = f.MarkDeprecated("old-ttl", "use --ttl")
 	f.StringVar(&s.chain, "chain", "", "chain")
 	f.BoolVar(&s.mainnet, "mainnet", false, "mainnet shortcut")
 	MarkConfigExclusive(f, "chain", "mainnet")
@@ -73,6 +75,9 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	fund.Flags().Int("number", 0, "number")
 	fund.Flags().String("seed", "", "seed")
 	fund.MarkFlagsOneRequired("number", "seed")
+	fund.Flags().Int("from", 0, "from")
+	fund.Flags().Int("to", 0, "to")
+	fund.MarkFlagsRequiredTogether("from", "to")
 
 	p2p.AddCommand(sensor)
 	root.AddCommand(p2p, fund, &cobra.Command{Use: "loadtest"})
@@ -231,6 +236,35 @@ func TestApplyConfigExclusiveFlagsBothInTheFile(t *testing.T) {
 	}
 	if _, err := run(t, "p2p:\n  sensor:\n    sensor-id: x\n    key-file: /keys/a\n    key: 0xabc\n", "--key", "0xdef"); err != nil {
 		t.Errorf("with --key given, both config values are skipped, got %v", err)
+	}
+}
+
+func TestApplyConfigFalseBoolDoesNotTripExclusiveGroups(t *testing.T) {
+	s, err := run(t, "p2p:\n  sensor:\n    sensor-id: x\n    chain: amoy\n    mainnet: false\n")
+	if err != nil || s.chain != "amoy" || s.mainnet {
+		t.Errorf("chain = %q, mainnet = %v, err = %v: mainnet: false should not conflict with chain", s.chain, s.mainnet, err)
+	}
+}
+
+func TestApplyConfigFillsRequiredTogetherGroups(t *testing.T) {
+	if _, err := runCommand(t, "fund:\n  number: 1\n  from: 1\n", "fund"); err == nil || !strings.Contains(err.Error(), "must all be set") {
+		t.Errorf("from without to: err = %v, want cobra's required-together error", err)
+	}
+	if _, err := runCommand(t, "fund:\n  number: 1\n  from: 1\n", "fund", "--to", "2"); err != nil {
+		t.Errorf("from in the file with --to: %v", err)
+	}
+}
+
+func TestApplyConfigWarnsAboutDeprecatedFlags(t *testing.T) {
+	root, _ := newTestCommand(loadConfig(t, "p2p:\n  sensor:\n    sensor-id: x\n    old-ttl: 1h\n"))
+	stderr := new(bytes.Buffer)
+	root.SetErr(stderr)
+	root.SetArgs([]string{"p2p", "sensor"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr.String(), "Flag --old-ttl has been deprecated, use --ttl") {
+		t.Errorf("stderr = %q, want the deprecation warning", stderr.String())
 	}
 }
 

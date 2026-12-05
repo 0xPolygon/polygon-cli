@@ -138,7 +138,10 @@ p2p:
   for `--rpc-url` or `HEIMDALL_REST_URL` for `heimdall --rest-url`.
 - A value is skipped when another flag of its mutually exclusive group, such as
   `--key` for `--key-file`, is given on the command line. Setting two flags of
-  one such group in the file is an error.
+  one such group in the file is an error, unless one is a bool set to `false`.
+- A required flag, or a flag in a group of which one or all are required, counts
+  as given when set from the file, so its environment variable no longer
+  overrides it.
 - A command reads the top level, then each section on its path, so `loadtest:`
   can set `--rpc-url` for `loadtest uniswapv3`. A deeper section wins.
 - Values are read as the text written, not converted to YAML types, so
