@@ -186,6 +186,19 @@ func TestAbiEncode(t *testing.T) {
 			Expected: "0x4f0f2614123456000000000000000000000000000000000000000000000000000000000012345678900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000000000000dffffffff88888888888ffff11100000000000000000000000000000000000000",
 		},
 		{
+			// cast calldata "f(bytes9,bytes20,bytes32)" 0xffffffffffffffffff 0x85da99c8a7c2c95964c8efd687e95e632fc533d6 0x1234567890123456789012345678901234567890123456789012345678901234
+			Name: "bytes<M> Encoding wider than 8 bytes",
+			Input: AbiEncodeInput{
+				FunctionSignature: "f(bytes9,bytes20,bytes32)",
+				FunctionInputs: []string{
+					"0xffffffffffffffffff",
+					"0x85da99c8a7c2c95964c8efd687e95e632fc533d6",
+					"0x1234567890123456789012345678901234567890123456789012345678901234",
+				},
+			},
+			Expected: "0x913b51e2ffffffffffffffffff000000000000000000000000000000000000000000000085da99c8a7c2c95964c8efd687e95e632fc533d60000000000000000000000001234567890123456789012345678901234567890123456789012345678901234",
+		},
+		{
 			Name: "Error: invalid bytes<M> Encoding",
 			Input: AbiEncodeInput{
 				FunctionSignature: "f(bytes3)",
@@ -194,6 +207,16 @@ func TestAbiEncode(t *testing.T) {
 				},
 			},
 			ErrMsg: "invalid string length",
+		},
+		{
+			Name: "Error: invalid bytes<M> Encoding. not hexadecimal",
+			Input: AbiEncodeInput{
+				FunctionSignature: "f(bytes3)",
+				FunctionInputs: []string{
+					"0x12345g",
+				},
+			},
+			ErrMsg: "invalid byte",
 		},
 		{
 			Name: "Error: invalid bytes Encoding. odd number of digits",
