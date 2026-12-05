@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/0xPolygon/polygon-cli/flag"
 	"github.com/0xPolygon/polygon-cli/internal/heimdall/client"
 	"github.com/0xPolygon/polygon-cli/internal/heimdall/cmdutil"
 	"github.com/0xPolygon/polygon-cli/internal/heimdall/render"
@@ -42,7 +43,7 @@ func newRangeCmd() *cobra.Command {
 		Short: "Event-records since an id (optional time bound).",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !cmd.Flags().Changed("from-id") {
+			if !flag.IsSet(cmd, "from-id") {
 				return &client.UsageError{Msg: "--from-id is required"}
 			}
 			rest, cfg, err := pkg.RESTClient(cmd)
@@ -54,7 +55,7 @@ func newRangeCmd() *cobra.Command {
 			if toTime != "" {
 				q.Set("to_time", toTime)
 			}
-			if cmd.Flags().Changed("limit") {
+			if flag.IsSet(cmd, "limit") {
 				q.Set("pagination.limit", strconv.Itoa(limit))
 			}
 			body, status, err := rest.Get(cmd.Context(), "/clerk/time", q)

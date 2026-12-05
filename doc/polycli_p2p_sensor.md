@@ -222,6 +222,30 @@ polycli p2p sensor amoy-nodes.json \
   --database "json"
 ```
 
+### Config File
+
+The same flags can be set in a config file under `p2p.sensor` (see the config
+file section of the polycli README), and run with
+`polycli --config sensor.yaml p2p sensor nodes.json`:
+
+```yaml
+p2p:
+  sensor:
+    sensor-id: "sensor-amoy"
+    network-id: 80002
+    genesis-hash: "0x7202b2b53c5a0836e773e319d18922cc756dd67432f9a1f65352b61f4406c697"
+    fork-id: "dbfe071c"
+    bootnodes:
+      - "enode://b8f1cc9c5d4403703fbf377116469667d2b1823c0daf16b7250aa576bacf399e42c3930ccfcb02c5df6879565a2b8931335565f0e8d3f8e72385ecf4a4bf160a@3.36.224.80:30303"
+      - "enode://8729e0c825f3d9cad382555f3e46dcff21af323e89025a0e6312df541f4a9e73abfa562d64906f5e59c51fe6f0501b3e61b07979606c56329c020ed739910759@54.194.245.5:30303"
+    discovery-dns: "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@amoy.polygon-peers.io"
+    write-blocks: true
+    write-block-events: true
+    write-txs: true
+    write-tx-events: true
+    database: "json"
+```
+
 [mainnet-genesis]: https://github.com/0xPolygon/bor/blob/master/builder/files/genesis-mainnet-v1.json
 [amoy-genesis]: https://github.com/0xPolygon/bor/blob/master/builder/files/genesis-amoy.json
 [bootnodes]: https://docs.polygon.technology/pos/reference/seed-and-bootnodes/
