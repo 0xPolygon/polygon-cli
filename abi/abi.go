@@ -567,14 +567,14 @@ func ConvertByteSize(value string, byteType string) (string, error) {
 
 	value = strings.TrimPrefix(value, "0x")
 
-	// Check if the string is a valid hexadecimal
-	_, err = strconv.ParseUint(value, 16, 64)
-	if err != nil {
-		return "", err
-	}
-
 	if len(value) != byteSize*2 {
 		return "", fmt.Errorf("invalid string length %s", value)
+	}
+
+	// Check if the string is a valid hexadecimal. A bytes<M> value can be up
+	// to 32 bytes wide, so it is decoded as hex and not parsed as a uint64.
+	if _, err = hex.DecodeString(value); err != nil {
+		return "", err
 	}
 
 	paddedHex := rightPadWithZeros(value, 64)
