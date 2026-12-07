@@ -170,9 +170,18 @@ and after later ones, as a peer that has not reached the fork yet. Nodes that
 never upgraded accept it until they pass the fork on a diverging chain.
 `--fork-id` and `--fork-next` can be updated at any time, not at the fork.
 
-The sensor does not check peers' fork IDs; it logs them as `fork_id` and
-`fork_next`. A peer whose chain is incompatible rejects the sensor's fork ID.
-Network ID and genesis hash are still checked.
+Peers don't need the sensor's fork ID: each peer checks the sensor's fork ID
+against its own chain config and rejects it if their chains are incompatible.
+The sensor logs each peer's `fork_id` and `fork_next`, checks network ID and
+genesis hash, and on its own side:
+
+- Rejects a peer on its fork ID whose latest block is at or past
+  `--fork-next`, since that peer passed the fork without activating it. Only
+  eth/69 peers report their latest block, and a `--fork-next` timestamp is not
+  checked.
+- Warns "Peer expects a different next fork" when a peer on its fork ID
+  advertises another next fork. Upgraded nodes advertise the next fork before
+  it activates, so this catches a wrong or missing `--fork-next` early.
 
 ## Examples
 

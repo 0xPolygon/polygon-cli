@@ -107,6 +107,7 @@ type (
 		staticNodes  []*enode.Node
 		trustedNodes []*enode.Node
 		privateKey   *ecdsa.PrivateKey
+		forkID       forkid.ID
 		nat          nat.Interface
 	}
 )
@@ -160,8 +161,9 @@ var SensorCmd = &cobra.Command{
 			return errors.New("network ID must be greater than zero")
 		}
 
-		if len(inputSensorParams.ForkID) != 4 {
-			return fmt.Errorf("fork ID must be 4 bytes, got %d", len(inputSensorParams.ForkID))
+		inputSensorParams.forkID, err = advertisedForkID(inputSensorParams)
+		if err != nil {
+			return err
 		}
 
 		inputSensorParams.privateKey, err = p2p.ParsePrivateKey(inputSensorParams.KeyFile, inputSensorParams.PrivateKey)
@@ -306,7 +308,7 @@ var SensorCmd = &cobra.Command{
 			SensorID:                   inputSensorParams.SensorID,
 			NetworkID:                  inputSensorParams.NetworkID,
 			Conns:                      conns,
-			ForkID:                     forkid.ID{Hash: [4]byte(inputSensorParams.ForkID), Next: inputSensorParams.ForkNext},
+			ForkID:                     inputSensorParams.forkID,
 			RequestsCache:              inputSensorParams.RequestsCache,
 			ParentsCache:               inputSensorParams.ParentsCache,
 			ShouldBroadcastTx:          inputSensorParams.ShouldBroadcastTx,
@@ -611,6 +613,15 @@ func discoverPeers(server *ethp2p.Server) {
 	log.Info().
 		Int("discovered_peers", count).
 		Msg("Finished DNS discovery")
+}
+
+// advertisedForkID returns the fork ID the sensor advertises: --fork-id with
+// --fork-next as the next fork.
+func advertisedForkID(params sensorParams) (forkid.ID, error) {
+	if len(params.ForkID) != 4 {
+		return forkid.ID{}, fmt.Errorf("fork ID must be 4 bytes, got %d", len(params.ForkID))
+	}
+	return forkid.ID{Hash: [4]byte(params.ForkID), Next: params.ForkNext}, nil
 }
 
 // getLatestBlock will get the latest block from an RPC provider.
