@@ -315,6 +315,13 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 		if f.Changed || envSet(f) || exclusiveFlagChanged(flags, f) {
 			continue
 		}
+		if isEmptyList(f, values[key]) {
+			// An empty list means "none of these", which the default already
+			// covers for the list flags polycli has (--bootnodes alongside
+			// --discovery-dns, say), so it isn't worth failing a deployment over.
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config %s: ignoring an empty list; --%s keeps its default\n", qualified(sections[key], key), f.Name)
+			continue
+		}
 		apply = append(apply, key)
 	}
 	if err := checkExclusive(flags, apply, values, sections); err != nil {
@@ -470,9 +477,6 @@ func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 		if _, ok := f.Value.(pflag.SliceValue); !ok {
 			return fmt.Errorf("is a list, but --%s takes a single value", f.Name)
 		}
-		if len(value.Content) == 0 {
-			return errors.New("is an empty list; remove the key to keep the default")
-		}
 		for _, item := range value.Content {
 			item = resolve(item)
 			if item.Kind != yaml.ScalarNode || isNull(item) {
@@ -490,6 +494,11 @@ func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 	default:
 		return errors.New("must be a value or a list, not a map")
 	}
+}
+
+func isEmptyList(f *pflag.Flag, value *yaml.Node) bool {
+	_, ok := f.Value.(pflag.SliceValue)
+	return ok && value.Kind == yaml.SequenceNode && len(value.Content) == 0
 }
 
 func mustCountAsGiven(f *pflag.Flag) bool {

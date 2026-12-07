@@ -146,7 +146,8 @@ p2p:
   can set `--rpc-url` for `loadtest uniswapv3`. A deeper section wins.
 - Values are read as the text written, not converted to YAML types, so
   `fork-id: 01000000` and `sensor-id: 007` are not read as numbers.
-- Lists set list flags such as `--bootnodes` to exactly their items.
+- Lists set list flags such as `--bootnodes` to exactly their items. An empty
+  list is skipped with a warning, keeping the flag's default.
 - YAML anchors, aliases and `<<` merge keys work. Keys starting with `x-` are
   ignored, so they can hold shared values.
 - Every key on a command's path must be a flag of that section's command or a

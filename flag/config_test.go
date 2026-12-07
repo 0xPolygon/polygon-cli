@@ -268,6 +268,25 @@ func TestApplyConfigWarnsAboutDeprecatedFlags(t *testing.T) {
 	}
 }
 
+func TestApplyConfigSkipsEmptyListsWithAWarning(t *testing.T) {
+	root, s := newTestCommand(loadConfig(t, "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: []\n"))
+	stderr := new(bytes.Buffer)
+	root.SetErr(stderr)
+	root.SetArgs([]string{"p2p", "sensor"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(s.nodes, " "); got != "default" {
+		t.Errorf("bootnodes = %q, want the default kept", got)
+	}
+	if want := "config p2p.sensor.bootnodes: ignoring an empty list; --bootnodes keeps its default"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+	if _, err := run(t, "p2p:\n  sensor:\n    sensor-id: x\n    port: []\n"); err == nil || !strings.Contains(err.Error(), "takes a single value") {
+		t.Errorf("empty list for a single-value flag: err = %v, want an error", err)
+	}
+}
+
 func TestApplyConfigFillsOneRequiredGroups(t *testing.T) {
 	if _, err := runCommand(t, "", "fund"); err == nil {
 		t.Fatal("fund ran without any flag of its one-required group")
@@ -392,7 +411,6 @@ func TestApplyConfigErrors(t *testing.T) {
 		{"bad value", "p2p:\n  sensor:\n    sensor-id: x\n    port: abc\n", "config p2p.sensor.port"},
 		{"null value", "p2p:\n  sensor:\n    sensor-id: x\n    rpc:\n", "config p2p.sensor.rpc: has no value"},
 		{"null list item", "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: [enode://a, ~]\n", "list items must be values"},
-		{"empty list", "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: []\n", "is an empty list"},
 		{"section is not a map", "p2p:\n  sensor: 5\n", `config section "p2p.sensor" must be a map`},
 	}
 	for _, tt := range tests {
