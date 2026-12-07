@@ -61,8 +61,10 @@ type Config struct {
 	path string
 	root *yaml.Node
 	// warnUnknown skips unknown keys with a warning instead of failing, from
-	// `config: {unknown-keys: warn}`.
-	warnUnknown bool
+	// `config: {unknown-keys: warn}`. unknownSettings are the config section's
+	// own unknown settings it skipped, reported with the other unknown keys.
+	warnUnknown     bool
+	unknownSettings []string
 }
 
 // LoadConfig reads the config file at path, or the default config file in the
@@ -112,26 +114,53 @@ func LoadConfig(path string) (*Config, error) {
 // the config file itself rather than flags. --config can't be set from the
 // file, so the name can't clash with a flag.
 func (c *Config) readSettings() error {
-	var section *yaml.Node
-	for i := 0; i+1 < len(c.root.Content); i += 2 {
-		if c.root.Content[i].Value == settingsSection {
-			section = c.root.Content[i+1]
-		}
-	}
-	settings, err := mapEntries(section, settingsSection)
+	settings, err := mapEntries(lookupKey(c.root, settingsSection), settingsSection)
 	if err != nil {
 		return err
 	}
+	if value, ok := settings[unknownKeysSetting]; ok {
+		if value.Kind != yaml.ScalarNode || (value.Value != "error" && value.Value != "warn") {
+			return fmt.Errorf("%s.%s must be error or warn", settingsSection, unknownKeysSetting)
+		}
+		c.warnUnknown = value.Value == "warn"
+	}
 	for _, key := range sortedKeys(settings) {
-		value := settings[key]
-		switch key {
-		case unknownKeysSetting:
-			if value.Kind != yaml.ScalarNode || (value.Value != "error" && value.Value != "warn") {
-				return fmt.Errorf("%s.%s must be error or warn", settingsSection, key)
-			}
-			c.warnUnknown = value.Value == "warn"
-		default:
+		if key == unknownKeysSetting {
+			continue
+		}
+		if !c.warnUnknown {
 			return fmt.Errorf("unknown setting %s.%s", settingsSection, key)
+		}
+		c.unknownSettings = append(c.unknownSettings, qualified(settingsSection, key))
+	}
+	return nil
+}
+
+// lookupKey returns the value of key in a mapping node, following YAML merge
+// keys like mapEntries does: a key written in the map wins over a merged one.
+// It doesn't check for duplicates, which ApplyConfig reports.
+func lookupKey(node *yaml.Node, key string) *yaml.Node {
+	node = resolve(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	var merged []*yaml.Node
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		switch node.Content[i].Value {
+		case key:
+			return node.Content[i+1]
+		case mergeKey:
+			value := resolve(node.Content[i+1])
+			if value.Kind == yaml.SequenceNode {
+				merged = append(merged, value.Content...)
+			} else {
+				merged = append(merged, value)
+			}
+		}
+	}
+	for _, m := range merged {
+		if value := lookupKey(m, key); value != nil {
+			return value
 		}
 	}
 	return nil
@@ -229,7 +258,7 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 	values := map[string]*yaml.Node{}
 	sections := map[string]string{}
 	node := cfg.root
-	var unknown []string
+	unknown := append([]string{}, cfg.unknownSettings...)
 	for i, c := range chain {
 		section := ConfigSection(c)
 		if i > 0 {

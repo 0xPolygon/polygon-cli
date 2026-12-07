@@ -565,3 +565,23 @@ func TestLoadConfigSettings(t *testing.T) {
 		t.Errorf("empty config section: %v", err)
 	}
 }
+
+func TestApplyConfigWarnCoversConfigSettings(t *testing.T) {
+	root, _ := newTestCommand(loadConfig(t, "config:\n  future-setting: true\n  unknown-keys: warn\np2p:\n  sensor:\n    sensor-id: x\n"))
+	stderr := new(bytes.Buffer)
+	root.SetErr(stderr)
+	root.SetArgs([]string{"p2p", "sensor"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("an unknown config setting with unknown-keys: warn: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "ignoring unknown keys: config.future-setting") {
+		t.Errorf("stderr = %q, want the unknown setting listed", stderr.String())
+	}
+}
+
+func TestLoadConfigReadsMergedSettings(t *testing.T) {
+	yaml := "x-base: &base\n  config:\n    unknown-keys: warn\n<<: *base\np2p:\n  sensor:\n    sensor-id: x\n    newer-flag: true\n"
+	if _, err := run(t, yaml); err != nil {
+		t.Errorf("unknown-keys: warn from a merged config section: %v", err)
+	}
+}

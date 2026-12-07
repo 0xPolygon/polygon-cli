@@ -153,7 +153,8 @@ p2p:
   subcommand's section, so a typo stops the command. Duplicate keys are errors.
 - To run one file on polycli versions with different flags, set
   `unknown-keys: warn` in the top-level `config` section. Unknown keys and
-  sections are then skipped, and listed in one warning on stderr. Bad values,
+  sections, including unknown `config` settings, are then skipped, and listed
+  in one warning on stderr. Bad values,
   duplicate keys and conflicting flags are still errors. A typo is skipped the
   same way, so keep the default, `error`, unless you need this:
 
