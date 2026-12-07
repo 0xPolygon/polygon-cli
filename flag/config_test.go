@@ -268,7 +268,7 @@ func TestApplyConfigWarnsAboutDeprecatedFlags(t *testing.T) {
 	}
 }
 
-func TestApplyConfigSkipsEmptyListsWithAWarning(t *testing.T) {
+func TestApplyConfigClearsListsGivenAsEmptyWithAWarning(t *testing.T) {
 	root, s := newTestCommand(loadConfig(t, "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: []\n"))
 	stderr := new(bytes.Buffer)
 	root.SetErr(stderr)
@@ -276,11 +276,15 @@ func TestApplyConfigSkipsEmptyListsWithAWarning(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(s.nodes, " "); got != "default" {
-		t.Errorf("bootnodes = %q, want the default kept", got)
+	if len(s.nodes) != 0 {
+		t.Errorf("bootnodes = %q, want the default cleared", s.nodes)
 	}
-	if want := "config p2p.sensor.bootnodes: ignoring an empty list; --bootnodes keeps its default"; !strings.Contains(stderr.String(), want) {
+	if want := "config p2p.sensor.bootnodes: empty list, so --bootnodes has no values"; !strings.Contains(stderr.String(), want) {
 		t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+	merged := "x-d: &d\n  bootnodes: [enode://a]\np2p:\n  sensor:\n    <<: *d\n    sensor-id: x\n    bootnodes: []\n"
+	if s := mustRun(t, merged); len(s.nodes) != 0 {
+		t.Errorf("bootnodes = %q, want an explicit empty list to override the merged one", s.nodes)
 	}
 	if _, err := run(t, "p2p:\n  sensor:\n    sensor-id: x\n    port: []\n"); err == nil || !strings.Contains(err.Error(), "takes a single value") {
 		t.Errorf("empty list for a single-value flag: err = %v, want an error", err)

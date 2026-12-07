@@ -315,13 +315,6 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 		if f.Changed || envSet(f) || exclusiveFlagChanged(flags, f) {
 			continue
 		}
-		if isEmptyList(f, values[key]) {
-			// An empty list means "none of these", which the default already
-			// covers for the list flags polycli has (--bootnodes alongside
-			// --discovery-dns, say), so it isn't worth failing a deployment over.
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config %s: ignoring an empty list; --%s keeps its default\n", qualified(sections[key], key), f.Name)
-			continue
-		}
 		apply = append(apply, key)
 	}
 	if err := checkExclusive(flags, apply, values, sections); err != nil {
@@ -329,6 +322,11 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 	}
 	for _, key := range apply {
 		f := flags.Lookup(key)
+		if isEmptyList(f, values[key]) {
+			// Legitimate (no --bootnodes when --discovery-dns finds peers, say)
+			// but easy to render by accident, so it is applied with a warning.
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config %s: empty list, so --%s has no values\n", qualified(sections[key], key), f.Name)
+		}
 		if err := setFlag(flags, f, values[key]); err != nil {
 			return fmt.Errorf("config %s: %w", qualified(sections[key], key), err)
 		}
@@ -474,8 +472,14 @@ func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 		}
 		return set(value.Value)
 	case yaml.SequenceNode:
-		if _, ok := f.Value.(pflag.SliceValue); !ok {
+		slice, ok := f.Value.(pflag.SliceValue)
+		if !ok {
 			return fmt.Errorf("is a list, but --%s takes a single value", f.Name)
+		}
+		if len(value.Content) == 0 {
+			// Clears the default. Not marked as given, so a required flag still
+			// needs a value.
+			return slice.Replace(nil)
 		}
 		for _, item := range value.Content {
 			item = resolve(item)
