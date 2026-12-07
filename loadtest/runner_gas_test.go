@@ -126,12 +126,30 @@ func TestRunnerGasPriceDecrease(t *testing.T) {
 		t.Errorf("fee history fetched again at the same block")
 	}
 
-	// The base fee falls on the next block: the price must follow it down
-	// instead of staying at the previous high.
-	chain.set(50, 1001)
-	r.cachedLatestBlockTime = time.Time{} // expire the latest block cache
-	gp, _ = r.getSuggestedGasPrices(ctx)
-	if gp == nil || gp.Int64() != 110 {
-		t.Errorf("price after base fee drop = %v, want 110", gp)
+	// advance moves the chain to the given block with the given base fee and
+	// returns the price suggested there.
+	advance := func(baseFee, blockNum uint64) *big.Int {
+		chain.set(baseFee, blockNum)
+		r.cachedLatestBlockTime = time.Time{} // expire the latest block cache
+		gp, _ := r.getSuggestedGasPrices(ctx)
+		return gp
+	}
+
+	// A falling base fee is held back for blocksToWait blocks, so that the
+	// price does not follow every fluctuation...
+	for blockNum := uint64(1001); blockNum < 1005; blockNum++ {
+		if gp := advance(50, blockNum); gp == nil || gp.Int64() != 210 {
+			t.Fatalf("price at block %d = %v, want 210 (decrease held back)", blockNum, gp)
+		}
+	}
+	// ...and then applied. This is what failed on main, where the price never
+	// went down.
+	if gp := advance(50, 1005); gp == nil || gp.Int64() != 110 {
+		t.Fatalf("price at block 1005 = %v, want 110", gp)
+	}
+
+	// An increase is applied at once.
+	if gp := advance(100, 1006); gp == nil || gp.Int64() != 210 {
+		t.Errorf("price after base fee rise = %v, want 210", gp)
 	}
 }
