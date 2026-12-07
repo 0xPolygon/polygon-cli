@@ -153,6 +153,36 @@ Two metrics track what is being dropped: `sensor_broadcast_txs_validated`
 Transactions that fail to decode at all never reach validation and are counted
 separately by `sensor_tx_decode_errors`.
 
+## Fork IDs
+
+Peers exchange EIP-2124 fork IDs in the status handshake: a checksum of the
+genesis hash and every fork activated so far, and the block number or
+timestamp of the next scheduled fork. Each node checks a peer's fork ID against
+its own chain config. A hard fork changes the fork ID at its activation, and an
+upgraded node then rejects a peer that advertises the old fork ID with no next
+fork, so a sensor started with only `--fork-id` after a fork only reaches
+nodes that never upgraded.
+
+Set `--fork-next` to the next fork once it is scheduled, keeping `--fork-id`
+at the current fork ID. The sensor then advertises the fork ID an upgraded
+node advertises before the fork, and nodes keep accepting it after the fork
+and after later ones, as a peer that has not reached the fork yet. Nodes that
+never upgraded accept it until they pass the fork on a diverging chain.
+`--fork-id` and `--fork-next` can be updated at any time, not at the fork.
+
+Peers don't need the sensor's fork ID: each peer checks the sensor's fork ID
+against its own chain config and rejects it if their chains are incompatible.
+The sensor logs each peer's `fork_id` and `fork_next`, checks network ID and
+genesis hash, and on its own side:
+
+- Rejects a peer on its fork ID whose latest block is at or past
+  `--fork-next`, since that peer passed the fork without activating it. Only
+  eth/69 peers report their latest block, and a `--fork-next` timestamp is not
+  checked.
+- Warns "Peer expects a different next fork" when a peer on its fork ID
+  advertises another next fork. Upgraded nodes advertise the next fork before
+  it activates, so this catches a wrong or missing `--fork-next` early.
+
 ## Examples
 
 ### Mainnet
@@ -170,6 +200,7 @@ polycli p2p sensor nodes.json \
   --write-tx-events=true \
   --genesis-hash "0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b" \
   --fork-id "22d523b2" \
+  --fork-next 98803800 \
   --rpc "https://polygon-rpc.com" \
   --discovery-dns "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@pos.polygon-peers.io" \
   --pprof \
@@ -192,7 +223,7 @@ polycli p2p sensor amoy-nodes.json \
   --write-txs=true \
   --write-tx-events=true \
   --genesis-hash "0x7202b2b53c5a0836e773e319d18922cc756dd67432f9a1f65352b61f4406c697" \
-  --fork-id "8b7e4175" \
+  --fork-id "dbfe071c" \
   --rpc "https://rpc-amoy.polygon.technology" \
   --discovery-dns "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@amoy.polygon-peers.io" \
   --pprof \

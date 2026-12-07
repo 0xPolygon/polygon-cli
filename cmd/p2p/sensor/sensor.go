@@ -88,6 +88,7 @@ type (
 		RPC                              string
 		GenesisHash                      string
 		ForkID                           []byte
+		ForkNext                         uint64
 		DialRatio                        int
 		NAT                              string
 		DiscoveryDNS                     string
@@ -106,6 +107,7 @@ type (
 		staticNodes  []*enode.Node
 		trustedNodes []*enode.Node
 		privateKey   *ecdsa.PrivateKey
+		forkID       forkid.ID
 		nat          nat.Interface
 	}
 )
@@ -157,6 +159,11 @@ var SensorCmd = &cobra.Command{
 
 		if inputSensorParams.NetworkID == 0 {
 			return errors.New("network ID must be greater than zero")
+		}
+
+		inputSensorParams.forkID, err = advertisedForkID(inputSensorParams)
+		if err != nil {
+			return err
 		}
 
 		inputSensorParams.privateKey, err = p2p.ParsePrivateKey(inputSensorParams.KeyFile, inputSensorParams.PrivateKey)
@@ -301,7 +308,7 @@ var SensorCmd = &cobra.Command{
 			SensorID:                   inputSensorParams.SensorID,
 			NetworkID:                  inputSensorParams.NetworkID,
 			Conns:                      conns,
-			ForkID:                     forkid.ID{Hash: [4]byte(inputSensorParams.ForkID)},
+			ForkID:                     inputSensorParams.forkID,
 			RequestsCache:              inputSensorParams.RequestsCache,
 			ParentsCache:               inputSensorParams.ParentsCache,
 			ShouldBroadcastTx:          inputSensorParams.ShouldBroadcastTx,
@@ -608,6 +615,15 @@ func discoverPeers(server *ethp2p.Server) {
 		Msg("Finished DNS discovery")
 }
 
+// advertisedForkID returns the fork ID the sensor advertises: --fork-id with
+// --fork-next as the next fork.
+func advertisedForkID(params sensorParams) (forkid.ID, error) {
+	if len(params.ForkID) != 4 {
+		return forkid.ID{}, fmt.Errorf("fork ID must be 4 bytes, got %d", len(params.ForkID))
+	}
+	return forkid.ID{Hash: [4]byte(params.ForkID), Next: params.ForkNext}, nil
+}
+
 // getLatestBlock will get the latest block from an RPC provider.
 func getLatestBlock(url string) (*rpctypes.RawBlockResponse, error) {
 	client, err := rpc.Dial(url)
@@ -756,6 +772,8 @@ intrinsic gas, fees); rejected transactions are still cached and written to the 
 	f.DurationVar(&inputSensorParams.ProxyRPCTimeout, "proxy-rpc-timeout", 30*time.Second, "timeout for proxied RPC requests")
 	f.StringVar(&inputSensorParams.GenesisHash, "genesis-hash", "0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b", "genesis block hash")
 	f.BytesHexVar(&inputSensorParams.ForkID, "fork-id", []byte{34, 213, 35, 178}, "hex encoded fork ID (omit 0x)")
+	f.Uint64Var(&inputSensorParams.ForkNext, "fork-next", 0,
+		"block number or timestamp of the next fork after --fork-id, advertised so upgraded nodes keep accepting the sensor after it (see Fork IDs)")
 	f.IntVar(&inputSensorParams.DialRatio, "dial-ratio", 0,
 		`ratio of inbound to dialed connections (dial ratio of 2 allows 1/2 of connections to be dialed, setting to 0 defaults to 3)`)
 	f.StringVar(&inputSensorParams.NAT, "nat", "any", "NAT port mapping mechanism (any|none|upnp|pmp|pmp:<IP>|extip:<IP>)")
