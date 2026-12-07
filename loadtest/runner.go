@@ -77,6 +77,7 @@ type Runner struct {
 	cachedBlockNumber       *uint64
 	cachedGasPriceLock      sync.Mutex
 	cachedGasPrice          *big.Int
+	cachedGasPriceBlock     uint64 // block at which suggestMaxFeePerGas last changed cachedGasPrice
 	cachedGasTipCap         *big.Int
 	cachedLatestBlockNumber uint64
 	cachedLatestBlockTime   time.Time
@@ -1607,7 +1608,19 @@ func (r *Runner) suggestMaxFeePerGas(ctx context.Context, blockNumber uint64, fo
 	maxFeePerGas.Mul(baseFee, big.NewInt(2))
 	maxFeePerGas.Add(maxFeePerGas, priorityFee)
 
+	// A decreasing fee is only applied once the cached price is blocksToWait
+	// blocks old, to avoid following every small fluctuation. The age is
+	// measured from cachedGasPriceBlock and not from cachedBlockNumber, which
+	// the caller moves forward on every block, even when the price is kept.
+	const blocksToWait = 5
+	isDecreasing := r.cachedGasPrice != nil && maxFeePerGas.Cmp(r.cachedGasPrice) <= 0
+	canDecrease := blockNumber >= r.cachedGasPriceBlock+blocksToWait
+	if isDecreasing && !canDecrease {
+		return r.cachedGasPrice
+	}
+
 	r.cachedGasPrice = maxFeePerGas
+	r.cachedGasPriceBlock = blockNumber
 
 	log.Trace().
 		Uint64("blockNumber", header.Number.Uint64()).
