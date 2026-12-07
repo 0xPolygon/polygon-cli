@@ -151,6 +151,16 @@ p2p:
   ignored, so they can hold shared values.
 - Every key on a command's path must be a flag of that section's command or a
   subcommand's section, so a typo stops the command. Duplicate keys are errors.
+- To run one file on polycli versions with different flags, set
+  `unknown-keys: warn` in the top-level `config` section. Unknown keys and
+  sections are then skipped, and listed in one warning on stderr. Bad values,
+  duplicate keys and conflicting flags are still errors. A typo is skipped the
+  same way, so keep the default, `error`, unless you need this:
+
+  ```yaml
+  config:
+    unknown-keys: warn   # error (default) | warn
+  ```
 - A `--config` file that does not exist, and a config file that is not valid
   YAML, are errors. `help` and shell completion don't read the file.
 - The file does not read environment variables.

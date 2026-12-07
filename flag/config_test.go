@@ -502,3 +502,66 @@ func TestConfigSection(t *testing.T) {
 		t.Errorf("root section = %q, want the top level", got)
 	}
 }
+
+func TestApplyConfigWarnsAboutUnknownKeys(t *testing.T) {
+	yaml := `
+config:
+  unknown-keys: warn
+future-flag: 1
+p2p:
+  new-command:
+    a: 1
+  sensor:
+    sensor-id: x
+    port: 1
+    newer-flag: true
+`
+	root, s := newTestCommand(loadConfig(t, yaml))
+	stderr := new(bytes.Buffer)
+	root.SetErr(stderr)
+	root.SetArgs([]string{"p2p", "sensor"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("unknown keys with unknown-keys: warn: %v", err)
+	}
+	if s.sensorID != "x" || s.port != 1 {
+		t.Errorf("sensor-id = %q, port = %d: known keys should still apply", s.sensorID, s.port)
+	}
+	want := "ignoring unknown keys: future-flag, p2p.new-command, p2p.sensor.newer-flag"
+	if !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+}
+
+func TestApplyConfigUnknownKeysSetting(t *testing.T) {
+	if _, err := run(t, "config:\n  unknown-keys: error\np2p:\n  sensor:\n    sensor-id: x\n    newer-flag: true\n"); err == nil || !strings.Contains(err.Error(), "unknown keys: p2p.sensor.newer-flag") {
+		t.Errorf("unknown-keys: error: err = %v, want the unknown key error", err)
+	}
+	if _, err := run(t, "p2p:\n  config:\n    unknown-keys: warn\n  sensor:\n    sensor-id: x\n"); err == nil || !strings.Contains(err.Error(), "p2p.config") {
+		t.Errorf("config section below the top level: err = %v, want an unknown key error", err)
+	}
+	for _, yaml := range []string{
+		"config:\n  unknown-keys: warn\np2p:\n  sensor:\n    sensor-id: x\n    port: abc\n",
+		"config:\n  unknown-keys: warn\np2p:\n  sensor:\n    sensor-id: x\n    key: 0xabc\n    key-file: /x\n",
+		"config:\n  unknown-keys: warn\np2p:\n  sensor:\n    sensor-id: x\n    port: 1\n    port: 2\n",
+	} {
+		if _, err := run(t, yaml); err == nil {
+			t.Errorf("%q: unknown-keys: warn should not hide errors in known keys", yaml)
+		}
+	}
+}
+
+func TestLoadConfigSettings(t *testing.T) {
+	for yaml, want := range map[string]string{
+		"config:\n  unknown-keys: ignore\n": "config.unknown-keys must be error or warn",
+		"config:\n  unknown-keys: [warn]\n": "config.unknown-keys must be error or warn",
+		"config:\n  strict: true\n":         "unknown setting config.strict",
+		"config: warn\n":                    `config section "config" must be a map`,
+	} {
+		if _, err := LoadConfig(writeConfig(t, yaml)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want one containing %q", yaml, err, want)
+		}
+	}
+	if _, err := LoadConfig(writeConfig(t, "config:\n  # nothing set\n")); err != nil {
+		t.Errorf("empty config section: %v", err)
+	}
+}

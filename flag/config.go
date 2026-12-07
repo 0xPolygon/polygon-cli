@@ -42,6 +42,11 @@ const (
 	// MarkFlagsRequiredTogether. Cobra checks them with Changed.
 	cobraOneRequiredAnnotation      = "cobra_annotation_one_required"
 	cobraRequiredTogetherAnnotation = "cobra_annotation_required_if_others_set"
+	// settingsSection is the top-level section holding settings for the config
+	// file itself, and unknownKeysSetting chooses whether unknown keys are
+	// errors (the default) or warnings.
+	settingsSection    = ConfigFlag
+	unknownKeysSetting = "unknown-keys"
 	// mergeKey is YAML's merge key.
 	mergeKey = "<<"
 	// extensionPrefix marks keys that are ignored, so they can hold values
@@ -55,6 +60,9 @@ const (
 type Config struct {
 	path string
 	root *yaml.Node
+	// warnUnknown skips unknown keys with a warning instead of failing, from
+	// `config: {unknown-keys: warn}`.
+	warnUnknown bool
 }
 
 // LoadConfig reads the config file at path, or the default config file in the
@@ -93,7 +101,40 @@ func LoadConfig(path string) (*Config, error) {
 	if root.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("config file %s must be a map of command names to settings", path)
 	}
-	return &Config{path: path, root: root}, nil
+	cfg := &Config{path: path, root: root}
+	if err := cfg.readSettings(); err != nil {
+		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// readSettings reads the top-level `config` section, which holds settings for
+// the config file itself rather than flags. --config can't be set from the
+// file, so the name can't clash with a flag.
+func (c *Config) readSettings() error {
+	var section *yaml.Node
+	for i := 0; i+1 < len(c.root.Content); i += 2 {
+		if c.root.Content[i].Value == settingsSection {
+			section = c.root.Content[i+1]
+		}
+	}
+	settings, err := mapEntries(section, settingsSection)
+	if err != nil {
+		return err
+	}
+	for _, key := range sortedKeys(settings) {
+		value := settings[key]
+		switch key {
+		case unknownKeysSetting:
+			if value.Kind != yaml.ScalarNode || (value.Value != "error" && value.Value != "warn") {
+				return fmt.Errorf("%s.%s must be error or warn", settingsSection, key)
+			}
+			c.warnUnknown = value.Value == "warn"
+		default:
+			return fmt.Errorf("unknown setting %s.%s", settingsSection, key)
+		}
+	}
+	return nil
 }
 
 // Path returns the config file's path.
@@ -215,7 +256,7 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 		}
 		for _, key := range sortedKeys(entries) {
 			value := entries[key]
-			if strings.HasPrefix(key, extensionPrefix) {
+			if strings.HasPrefix(key, extensionPrefix) || (i == 0 && key == settingsSection) {
 				continue
 			}
 			if subcommands[key] && (value.Kind == yaml.MappingNode || isNull(value)) {
@@ -232,7 +273,9 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 			sections[key] = section
 		}
 	}
-	if len(unknown) > 0 {
+	if len(unknown) > 0 && cfg.warnUnknown {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config file %s: ignoring unknown keys: %s\n", cfg.path, strings.Join(unknown, ", "))
+	} else if len(unknown) > 0 {
 		return fmt.Errorf("config file %s has unknown keys: %s", cfg.path, strings.Join(unknown, ", "))
 	}
 
