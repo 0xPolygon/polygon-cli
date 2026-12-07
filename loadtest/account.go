@@ -1355,9 +1355,11 @@ func (ap *AccountPool) Next(ctx context.Context) (Account, error) {
 			return accCopy, nil
 		}
 
-		// Check if the account has a reusable nonce
+		// A reusable nonce is handed out through the returned copy and leaves
+		// the counter alone: rewinding the counter to it would hand out every
+		// nonce between the reused one and the head a second time.
 		if len(account.reusableNonces) > 0 {
-			account.nonce = account.reusableNonces[0]
+			accCopy.nonce = account.reusableNonces[0]
 			account.reusableNonces = account.reusableNonces[1:]
 		} else if !ap.rollDuplicateNonce() {
 			account.nonce++
