@@ -75,6 +75,8 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	fund.Flags().Int("number", 0, "number")
 	fund.Flags().String("seed", "", "seed")
 	fund.MarkFlagsOneRequired("number", "seed")
+	fund.Flags().StringSlice("addresses", nil, "addresses")
+	fund.MarkFlagsMutuallyExclusive("addresses", "number")
 	fund.Flags().Int("from", 0, "from")
 	fund.Flags().Int("to", 0, "to")
 	fund.MarkFlagsRequiredTogether("from", "to")
@@ -286,6 +288,9 @@ func TestApplyConfigClearsListsGivenAsEmptyWithAWarning(t *testing.T) {
 	if s := mustRun(t, merged); len(s.nodes) != 0 {
 		t.Errorf("bootnodes = %q, want an explicit empty list to override the merged one", s.nodes)
 	}
+	if _, err := runCommand(t, "fund:\n  addresses: []\n  number: 3\n", "fund"); err != nil {
+		t.Errorf("an empty list next to its mutually exclusive partner: %v", err)
+	}
 	if _, err := run(t, "p2p:\n  sensor:\n    sensor-id: x\n    port: []\n"); err == nil || !strings.Contains(err.Error(), "takes a single value") {
 		t.Errorf("empty list for a single-value flag: err = %v, want an error", err)
 	}
@@ -301,14 +306,14 @@ func TestApplyConfigFillsOneRequiredGroups(t *testing.T) {
 }
 
 func TestIsSet(t *testing.T) {
-	root, _ := newTestCommand(loadConfig(t, "verbosity: debug\np2p:\n  sensor:\n    sensor-id: x\n    rpc: https://config\n"))
+	root, _ := newTestCommand(loadConfig(t, "verbosity: debug\np2p:\n  sensor:\n    sensor-id: x\n    rpc: https://config\n    bootnodes: []\n"))
 	sensor, _, err := root.Find([]string{"p2p", "sensor"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := map[string]bool{}
 	sensor.RunE = func(cmd *cobra.Command, _ []string) error {
-		for _, name := range []string{"verbosity", "sensor-id", "rpc", "port", "ttl", "missing"} {
+		for _, name := range []string{"verbosity", "sensor-id", "rpc", "port", "ttl", "bootnodes", "missing"} {
 			got[name] = IsSet(cmd, name)
 		}
 		return nil
@@ -317,7 +322,7 @@ func TestIsSet(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{"verbosity": true, "sensor-id": true, "rpc": true, "port": true, "ttl": false, "missing": false}
+	want := map[string]bool{"verbosity": true, "sensor-id": true, "rpc": true, "port": true, "ttl": false, "bootnodes": false, "missing": false}
 	for name, w := range want {
 		if got[name] != w {
 			t.Errorf("IsSet(%s) = %v, want %v", name, got[name], w)
