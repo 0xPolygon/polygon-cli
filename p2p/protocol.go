@@ -371,6 +371,7 @@ func (c *conn) statusExchange69(packet *BorStatusPacket69) error {
 // and warns when a peer on the sensor's fork ID expects a different next fork.
 func (c *conn) checkForkID(local, remote forkid.ID, head *uint64) error {
 	if err := passedNextFork(local, remote, head); err != nil {
+		c.logger.Debug().Err(err).Msg("Rejecting peer on a chain that diverged at the next fork")
 		return err
 	}
 	if nextForkDiffers(local, remote) {
