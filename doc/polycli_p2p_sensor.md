@@ -255,7 +255,7 @@ p2p:
 ```bash
       --api-port uint                        port API server will listen on (default 8080)
       --blocks-cache-ttl duration            time to live for block cache entries (0 for no expiration) (default 10m0s)
-  -b, --bootnodes string                     comma separated nodes used for bootstrapping
+  -b, --bootnodes strings                    comma separated nodes used for bootstrapping
       --broadcast-block-hashes               broadcast block hashes to peers
       --broadcast-blocks                     broadcast full blocks to peers
       --broadcast-min-gas-price uint         minimum gas fee cap in wei a transaction must offer to be rebroadcast, matching bor's --miner.gasprice (0 to disable)

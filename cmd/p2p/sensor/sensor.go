@@ -37,7 +37,7 @@ import (
 
 type (
 	sensorParams struct {
-		Bootnodes                        string
+		Bootnodes                        []string
 		NetworkID                        uint64
 		NodesFile                        string
 		StaticNodesFile                  string
@@ -672,7 +672,7 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 
 func init() {
 	f := SensorCmd.Flags()
-	f.StringVarP(&inputSensorParams.Bootnodes, "bootnodes", "b", "", "comma separated nodes used for bootstrapping")
+	f.StringSliceVarP(&inputSensorParams.Bootnodes, "bootnodes", "b", nil, "comma separated nodes used for bootstrapping")
 	f.Uint64VarP(&inputSensorParams.NetworkID, "network-id", "n", 0, "filter discovered nodes by this network ID")
 	flag.MarkFlagsRequired(SensorCmd, "network-id")
 	// The Datastore backend is retired and --database=datastore is rejected.

@@ -585,3 +585,9 @@ func TestLoadConfigReadsMergedSettings(t *testing.T) {
 		t.Errorf("unknown-keys: warn from a merged config section: %v", err)
 	}
 }
+
+func TestLoadConfigIgnoresExtensionSettings(t *testing.T) {
+	if _, err := LoadConfig(writeConfig(t, "config:\n  x-note: shared by every deployment\n")); err != nil {
+		t.Errorf("x- key in the config section: %v", err)
+	}
+}

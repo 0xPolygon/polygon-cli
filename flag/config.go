@@ -125,7 +125,7 @@ func (c *Config) readSettings() error {
 		c.warnUnknown = value.Value == "warn"
 	}
 	for _, key := range sortedKeys(settings) {
-		if key == unknownKeysSetting {
+		if key == unknownKeysSetting || strings.HasPrefix(key, extensionPrefix) {
 			continue
 		}
 		if !c.warnUnknown {

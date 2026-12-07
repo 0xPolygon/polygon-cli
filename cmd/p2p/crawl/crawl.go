@@ -2,6 +2,7 @@ package crawl
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 
 type (
 	crawlParams struct {
-		Bootnodes            string
+		Bootnodes            []string
 		DiscoveryDNS         string
 		Timeout              string
 		timeout              time.Duration
@@ -82,6 +83,9 @@ var CrawlCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("unable to parse bootnodes: %w", err)
 		}
+		if len(cfg.Bootnodes) == 0 {
+			return errors.New("at least one bootnode is required")
+		}
 
 		db, err := enode.OpenDB(inputCrawlParams.Database)
 		if err != nil {
@@ -118,7 +122,7 @@ var CrawlCmd = &cobra.Command{
 
 func init() {
 	f := CrawlCmd.Flags()
-	f.StringVarP(&inputCrawlParams.Bootnodes, "bootnodes", "b", "",
+	f.StringSliceVarP(&inputCrawlParams.Bootnodes, "bootnodes", "b", nil,
 		`comma separated nodes used for bootstrapping. At least one bootnode is
 required, so other nodes in the network can discover each other`)
 	f.StringVarP(&inputCrawlParams.DiscoveryDNS, "discovery-dns", "", "", "enable EIP-1459, DNS Discovery to recover node list from given ENRTree")
