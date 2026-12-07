@@ -121,10 +121,10 @@ type EthProtocolOptions struct {
 	SensorID    string
 	NetworkID   uint64
 	Conns       *Conns
-
-	// Forks gives the fork ID advertised in the status handshake, computed
-	// for the head at the time, and the fork IDs accepted from peers.
-	Forks ForkSchedule
+	// ForkID is advertised in the status handshake. Peers are not checked
+	// against it: each peer checks it against its own chain config, which
+	// rejects the sensor if their chains are incompatible.
+	ForkID forkid.ID
 
 	// Cache configurations
 	RequestsCache ds.LRUOptions
@@ -278,7 +278,6 @@ func (c *conn) serve(version uint, opts EthProtocolOptions) error {
 // status packet format based on the negotiated protocol version.
 func (c *conn) statusExchange(version uint, opts EthProtocolOptions) error {
 	head := c.conns.HeadBlock()
-	forkID := opts.Forks.ID(head.Block.NumberU64(), head.Block.Time())
 
 	if version >= eth.ETH69 {
 		status := BorStatusPacket69{
@@ -286,29 +285,29 @@ func (c *conn) statusExchange(version uint, opts EthProtocolOptions) error {
 			NetworkID:       opts.NetworkID,
 			TD:              head.TD,
 			Genesis:         opts.GenesisHash,
-			ForkID:          forkID,
+			ForkID:          opts.ForkID,
 			EarliestBlock:   head.Block.NumberU64(),
 			LatestBlock:     head.Block.NumberU64(),
 			LatestBlockHash: head.Block.Hash(),
 		}
 
-		return c.statusExchange69(&status, opts.Forks)
+		return c.statusExchange69(&status)
 	}
 
 	status := StatusPacket68{
 		ProtocolVersion: uint32(version),
 		NetworkID:       opts.NetworkID,
 		Genesis:         opts.GenesisHash,
-		ForkID:          forkID,
+		ForkID:          opts.ForkID,
 		Head:            head.Block.Hash(),
 		TD:              head.TD,
 	}
 
-	return c.statusExchange68(&status, opts.Forks)
+	return c.statusExchange68(&status)
 }
 
 // statusExchange68 will exchange status message for ETH68 and below.
-func (c *conn) statusExchange68(packet *StatusPacket68, forks ForkSchedule) error {
+func (c *conn) statusExchange68(packet *StatusPacket68) error {
 	errc := make(chan error, 2)
 
 	go func() {
@@ -317,7 +316,7 @@ func (c *conn) statusExchange68(packet *StatusPacket68, forks ForkSchedule) erro
 	}()
 
 	go func() {
-		errc <- c.readStatus68(packet, forks)
+		errc <- c.readStatus68(packet)
 	}()
 
 	timeout := time.NewTimer(5 * time.Second)
@@ -338,7 +337,7 @@ func (c *conn) statusExchange68(packet *StatusPacket68, forks ForkSchedule) erro
 }
 
 // statusExchange69 will exchange status message for ETH69.
-func (c *conn) statusExchange69(packet *BorStatusPacket69, forks ForkSchedule) error {
+func (c *conn) statusExchange69(packet *BorStatusPacket69) error {
 	errc := make(chan error, 2)
 
 	go func() {
@@ -347,7 +346,7 @@ func (c *conn) statusExchange69(packet *BorStatusPacket69, forks ForkSchedule) e
 	}()
 
 	go func() {
-		errc <- c.readStatus69(packet, forks)
+		errc <- c.readStatus69(packet)
 	}()
 
 	timeout := time.NewTimer(5 * time.Second)
@@ -367,23 +366,6 @@ func (c *conn) statusExchange69(packet *BorStatusPacket69, forks ForkSchedule) e
 	return nil
 }
 
-// checkForkID rejects a peer whose fork ID hash is not in the schedule. A peer
-// on the same hash that expects a different next fork is still accepted, but
-// logged: either it or the sensor's fork schedule is wrong about that fork.
-func (c *conn) checkForkID(remote, local forkid.ID, forks ForkSchedule) error {
-	if !forks.Knows(remote.Hash) {
-		return fmt.Errorf("fork ID mismatch: %x not in the fork schedule (%s)", remote.Hash, forks)
-	}
-	if remote.Hash == local.Hash && remote.Next != 0 && remote.Next != local.Next {
-		c.logger.Warn().
-			Str("fork_id", hex.EncodeToString(remote.Hash[:])).
-			Uint64("peer_next_fork", remote.Next).
-			Uint64("next_fork", local.Next).
-			Msg("Peer expects a different next fork")
-	}
-	return nil
-}
-
 // countMsgReceived increments the Prometheus counter and per-peer message tracking for received messages.
 func (c *conn) countMsgReceived(messageName string, count float64) {
 	c.conns.metrics.messages.WithLabelValues(messageName, string(MsgReceived)).Add(count)
@@ -398,7 +380,7 @@ func (c *conn) countMsgSent(messageName string, count float64) {
 	c.messages.IncrementSent(messageName, int64(count))
 }
 
-func (c *conn) readStatus68(packet *StatusPacket68, forks ForkSchedule) error {
+func (c *conn) readStatus68(packet *StatusPacket68) error {
 	msg, err := c.rw.ReadMsg()
 	if err != nil {
 		return err
@@ -420,19 +402,17 @@ func (c *conn) readStatus68(packet *StatusPacket68, forks ForkSchedule) error {
 	if status.Genesis != packet.Genesis {
 		return fmt.Errorf("genesis mismatch: %v (!= %v)", status.Genesis, packet.Genesis)
 	}
-	if err := c.checkForkID(status.ForkID, packet.ForkID, forks); err != nil {
-		return err
-	}
 
 	c.logger.Info().
 		Interface("status", status).
 		Str("fork_id", hex.EncodeToString(status.ForkID.Hash[:])).
+		Uint64("fork_next", status.ForkID.Next).
 		Msg("New peer")
 
 	return nil
 }
 
-func (c *conn) readStatus69(packet *BorStatusPacket69, forks ForkSchedule) error {
+func (c *conn) readStatus69(packet *BorStatusPacket69) error {
 	msg, err := c.rw.ReadMsg()
 	if err != nil {
 		return err
@@ -454,13 +434,11 @@ func (c *conn) readStatus69(packet *BorStatusPacket69, forks ForkSchedule) error
 	if status.Genesis != packet.Genesis {
 		return fmt.Errorf("genesis mismatch: %v (!= %v)", status.Genesis, packet.Genesis)
 	}
-	if err := c.checkForkID(status.ForkID, packet.ForkID, forks); err != nil {
-		return err
-	}
 
 	c.logger.Info().
 		Interface("status", status).
 		Str("fork_id", hex.EncodeToString(status.ForkID.Hash[:])).
+		Uint64("fork_next", status.ForkID.Next).
 		Uint64("earliest_block", status.EarliestBlock).
 		Uint64("latest_block", status.LatestBlock).
 		Msg("New peer")
