@@ -147,7 +147,7 @@ p2p:
 - Values are read as the text written, not converted to YAML types, so
   `fork-id: 01000000` and `sensor-id: 007` are not read as numbers.
 - Lists set list flags such as `--bootnodes` to exactly their items. An empty
-  list clears the flag's default, with a warning.
+  list clears the flag's default, warning if there was one to clear.
 - YAML anchors, aliases and `<<` merge keys work. Keys starting with `x-` are
   ignored, so they can hold shared values.
 - Every key on a command's path must be a flag of that section's command or a

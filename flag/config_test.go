@@ -65,6 +65,8 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	sensor.MarkFlagsMutuallyExclusive("key-file", "key")
 	f.Duration("old-ttl", 0, "old ttl")
 	_ = f.MarkDeprecated("old-ttl", "use --ttl")
+	f.StringSlice("old-nodes", []string{"old"}, "old nodes")
+	_ = f.MarkDeprecated("old-nodes", "use --bootnodes")
 	f.StringVar(&s.chain, "chain", "", "chain")
 	f.BoolVar(&s.mainnet, "mainnet", false, "mainnet shortcut")
 	MarkConfigExclusive(f, "chain", "mainnet")
@@ -281,15 +283,47 @@ func TestApplyConfigClearsListsGivenAsEmptyWithAWarning(t *testing.T) {
 	if len(s.nodes) != 0 {
 		t.Errorf("bootnodes = %q, want the default cleared", s.nodes)
 	}
-	if want := "config p2p.sensor.bootnodes: empty list, so --bootnodes has no values"; !strings.Contains(stderr.String(), want) {
+	if want := "config p2p.sensor.bootnodes: empty list, so --bootnodes has no values instead of its default [default]"; !strings.Contains(stderr.String(), want) {
 		t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+
+	root, _ = newTestCommand(loadConfig(t, "fund:\n  addresses: []\n  number: 3\n"))
+	stderr.Reset()
+	root.SetErr(stderr)
+	root.SetArgs([]string{"fund"})
+	if err := root.Execute(); err != nil {
+		t.Errorf("an empty list next to its mutually exclusive partner: %v", err)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want no warning when the default is already empty", stderr.String())
+	}
+
+	root, _ = newTestCommand(loadConfig(t, "p2p:\n  sensor:\n    sensor-id: x\n    old-nodes: []\n"))
+	stderr.Reset()
+	root.SetErr(stderr)
+	root.SetArgs([]string{"p2p", "sensor"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr.String(), "deprecated") || !strings.Contains(stderr.String(), "--old-nodes has no values") {
+		t.Errorf("stderr = %q, want the cleared-default warning and no deprecation notice for an empty list", stderr.String())
+	}
+
+	required := &cobra.Command{Use: "tool", RunE: func(*cobra.Command, []string) error { return nil }}
+	required.Flags().StringSlice("names", nil, "names")
+	_ = required.MarkFlagRequired("names")
+	cfg := loadConfig(t, "tool:\n  names: []\n")
+	root = &cobra.Command{Use: "polycli", PersistentPreRunE: func(cmd *cobra.Command, _ []string) error { return ApplyConfig(cmd, cfg) }}
+	root.AddCommand(required)
+	root.SetOut(new(bytes.Buffer))
+	root.SetErr(new(bytes.Buffer))
+	root.SetArgs([]string{"tool"})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "--names is required: give at least one item") {
+		t.Errorf("empty list for a required flag: err = %v, want the required-list error", err)
 	}
 	merged := "x-d: &d\n  bootnodes: [enode://a]\np2p:\n  sensor:\n    <<: *d\n    sensor-id: x\n    bootnodes: []\n"
 	if s := mustRun(t, merged); len(s.nodes) != 0 {
 		t.Errorf("bootnodes = %q, want an explicit empty list to override the merged one", s.nodes)
-	}
-	if _, err := runCommand(t, "fund:\n  addresses: []\n  number: 3\n", "fund"); err != nil {
-		t.Errorf("an empty list next to its mutually exclusive partner: %v", err)
 	}
 	if _, err := run(t, "p2p:\n  sensor:\n    sensor-id: x\n    port: []\n"); err == nil || !strings.Contains(err.Error(), "takes a single value") {
 		t.Errorf("empty list for a single-value flag: err = %v, want an error", err)

@@ -241,9 +241,11 @@ func ConfigSection(cmd *cobra.Command) string {
 // to MarkFlagsOneRequired or MarkFlagsRequiredTogether, set from the file
 // counts as given. IsSet reports a flag set from the file as set.
 //
-// An empty list clears a list flag's default, with a warning, but doesn't
+// An empty list clears a list flag's default, warning if that default wasn't
+// already empty, but doesn't
 // count as choosing the flag: it isn't given, IsSet doesn't report it, and it
-// doesn't conflict with its mutually exclusive group.
+// doesn't conflict with its mutually exclusive group. A required list flag
+// can't be given an empty list.
 //
 // Every key on the path must be a flag of that section's command or a
 // subcommand's section, so a typo stops the command. Keys starting with "x-"
@@ -326,15 +328,17 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 	}
 	for _, key := range apply {
 		f := flags.Lookup(key)
-		if isEmptyList(f, values[key]) {
+		empty := isEmptyList(f, values[key])
+		if empty && len(f.Value.(pflag.SliceValue).GetSlice()) > 0 {
 			// Legitimate (no --bootnodes when --discovery-dns finds peers, say)
-			// but easy to render by accident, so it is applied with a warning.
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config %s: empty list, so --%s has no values\n", qualified(sections[key], key), f.Name)
+			// but easy to render by accident, so clearing a default warns. An
+			// empty default has nothing to clear, so that stays quiet.
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "config %s: empty list, so --%s has no values instead of its default %s\n", qualified(sections[key], key), f.Name, f.DefValue)
 		}
 		if err := setFlag(flags, f, values[key]); err != nil {
 			return fmt.Errorf("config %s: %w", qualified(sections[key], key), err)
 		}
-		if f.Deprecated != "" && !mustCountAsGiven(f) {
+		if f.Deprecated != "" && !mustCountAsGiven(f) && !empty {
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Flag --%s has been deprecated, %s\n", f.Name, f.Deprecated)
 		}
 		if !isEmptyList(f, values[key]) {
@@ -485,8 +489,10 @@ func setFlag(flags *pflag.FlagSet, f *pflag.Flag, value *yaml.Node) error {
 			return fmt.Errorf("is a list, but --%s takes a single value", f.Name)
 		}
 		if len(value.Content) == 0 {
-			// Clears the default. Not marked as given, so a required flag still
-			// needs a value.
+			// Clears the default without marking the flag as given.
+			if isRequired(f) {
+				return fmt.Errorf("is an empty list, but --%s is required: give at least one item", f.Name)
+			}
 			return slice.Replace(nil)
 		}
 		for _, item := range value.Content {
@@ -513,8 +519,13 @@ func isEmptyList(f *pflag.Flag, value *yaml.Node) bool {
 	return ok && value.Kind == yaml.SequenceNode && len(value.Content) == 0
 }
 
+func isRequired(f *pflag.Flag) bool {
+	required := f.Annotations[cobra.BashCompOneRequiredFlag]
+	return len(required) > 0 && required[0] == "true"
+}
+
 func mustCountAsGiven(f *pflag.Flag) bool {
-	if required := f.Annotations[cobra.BashCompOneRequiredFlag]; len(required) > 0 && required[0] == "true" {
+	if isRequired(f) {
 		return true
 	}
 	return len(f.Annotations[cobraOneRequiredAnnotation]) > 0 || len(f.Annotations[cobraRequiredTogetherAnnotation]) > 0
