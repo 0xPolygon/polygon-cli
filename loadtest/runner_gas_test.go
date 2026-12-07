@@ -1,51 +1,109 @@
 package loadtest
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/0xPolygon/polygon-cli/loadtest/config"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
 
-type rpcReq struct {
-	Method string `json:"method"`
-	ID     int    `json:"id"`
+// fakeFeeChain is a JSON-RPC endpoint whose latest block and base fee can be
+// changed between calls.
+type fakeFeeChain struct {
+	mu       sync.Mutex
+	baseFee  uint64
+	blockNum uint64
+
+	feeHistoryCalls atomic.Int32
+}
+
+func (f *fakeFeeChain) set(baseFee, blockNum uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.baseFee, f.blockNum = baseFee, blockNum
+}
+
+func (f *fakeFeeChain) handle(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+			ID     int    `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		f.mu.Lock()
+		baseFee, blockNum := f.baseFee, f.blockNum
+		f.mu.Unlock()
+
+		var result any
+		switch req.Method {
+		case "eth_blockNumber":
+			result = hexutil.EncodeUint64(blockNum)
+		case "eth_getBlockByNumber":
+			// Only the fields the decoder requires, all zero but the number
+			// and the base fee.
+			zeroHash := common.Hash{}.Hex()
+			result = map[string]any{
+				"number":           hexutil.EncodeUint64(blockNum),
+				"baseFeePerGas":    hexutil.EncodeUint64(baseFee),
+				"parentHash":       zeroHash,
+				"sha3Uncles":       zeroHash,
+				"stateRoot":        zeroHash,
+				"transactionsRoot": zeroHash,
+				"receiptsRoot":     zeroHash,
+				"mixHash":          zeroHash,
+				"miner":            "0x0000000000000000000000000000000000000000",
+				"difficulty":       "0x0",
+				"extraData":        "0x",
+				"gasLimit":         "0x0",
+				"gasUsed":          "0x0",
+				"timestamp":        "0x0",
+				"nonce":            "0x0000000000000000",
+				"logsBloom":        hexutil.Encode(make([]byte, types.BloomByteLength)),
+			}
+		case "eth_feeHistory":
+			f.feeHistoryCalls.Add(1)
+			result = map[string]any{
+				"baseFeePerGas": []string{hexutil.EncodeUint64(baseFee), hexutil.EncodeUint64(baseFee)},
+				"reward":        [][]string{{hexutil.EncodeUint64(10)}},
+			}
+		default:
+			result = "0x0"
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			t.Errorf("failed to write rpc response: %v", err)
+		}
+	}
 }
 
 func TestRunnerGasPriceDecrease(t *testing.T) {
-	var baseFee int64 = 100
-	var blockNum uint64 = 1000
+	chain := &fakeFeeChain{}
+	chain.set(100, 1000)
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req rpcReq
-		json.NewDecoder(r.Body).Decode(&req)
-		w.Header().Set("Content-Type", "application/json")
-		switch req.Method {
-		case "eth_blockNumber":
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":"0x%x"}`, req.ID, blockNum)
-		case "eth_getBlockByNumber":
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"number":"0x%x","baseFeePerGas":"0x%x","parentHash":"0x0000000000000000000000000000000000000000000000000000000000000000","difficulty":"0x0","extraData":"0x","gasLimit":"0x0","gasUsed":"0x0","miner":"0x0000000000000000000000000000000000000000","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","nonce":"0x0000000000000000","receiptsRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","sha3Uncles":"0x0000000000000000000000000000000000000000000000000000000000000000","stateRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","timestamp":"0x0","transactionsRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}}`, req.ID, blockNum, baseFee)
-		case "eth_feeHistory":
-			// Return a fee history where the latest base fee is our current baseFee
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"baseFeePerGas":["0x%x","0x%x"],"reward":[["0x%x"]]}}`, req.ID, baseFee, baseFee, 10)
-		case "eth_maxPriorityFeePerGas":
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":"0xa"}`, req.ID)
-		case "eth_chainId":
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":"0x89"}`, req.ID)
-		default:
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":"0x0"}`, req.ID)
-		}
-	}))
+	ts := httptest.NewServer(chain.handle(t))
 	defer ts.Close()
 
-	client, _ := ethclient.Dial(ts.URL)
+	client, err := ethclient.Dial(ts.URL)
+	if err != nil {
+		t.Fatalf("failed to dial fake rpc: %v", err)
+	}
+	defer client.Close()
+
 	r := &Runner{
 		cfg: &config.Config{
 			ChainSupportBaseFee:   true,
@@ -53,26 +111,27 @@ func TestRunnerGasPriceDecrease(t *testing.T) {
 		},
 		client: client,
 	}
+	ctx := t.Context()
 
-	ctx := context.Background()
-
-	// 1. Initial price
-	gp1, _ := r.getSuggestedGasPrices(ctx)
-	// baseFee 100 * 2 + priority 10 = 210
-	if gp1.Int64() != 210 {
-		t.Errorf("Expected 210, got %v", gp1)
+	// maxFeePerGas = 2 * baseFee + priority fee.
+	gp, _ := r.getSuggestedGasPrices(ctx)
+	if gp == nil || gp.Int64() != 210 {
+		t.Fatalf("initial price = %v, want 210", gp)
 	}
 
-	// 2. Decrease base fee and advance block
-	baseFee = 50
-	blockNum = 1001
-	// Reset the cache to force a new fetch
-	r.cachedLatestBlockTime = time.Time{}
+	// A second call at the same block is served from the cache.
+	calls := chain.feeHistoryCalls.Load()
+	r.getSuggestedGasPrices(ctx)
+	if chain.feeHistoryCalls.Load() != calls {
+		t.Errorf("fee history fetched again at the same block")
+	}
 
-	gp2, _ := r.getSuggestedGasPrices(ctx)
-	// new baseFee 50 * 2 + priority 10 = 110
-	// Before the fix, this would have returned 210 because of the broken blocksToWait logic.
-	if gp2.Int64() != 110 {
-		t.Errorf("Expected 110, got %v", gp2)
+	// The base fee falls on the next block: the price must follow it down
+	// instead of staying at the previous high.
+	chain.set(50, 1001)
+	r.cachedLatestBlockTime = time.Time{} // expire the latest block cache
+	gp, _ = r.getSuggestedGasPrices(ctx)
+	if gp == nil || gp.Int64() != 110 {
+		t.Errorf("price after base fee drop = %v, want 110", gp)
 	}
 }
