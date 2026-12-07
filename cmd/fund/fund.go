@@ -86,17 +86,7 @@ func runFunding(ctx context.Context) error {
 
 	// Fund wallets.
 	log.Debug().Msg("Checking if multicall3 is supported")
-	var multicall3Addr *common.Address
-	if len(params.Multicall3Address) > 0 {
-		addr := common.HexToAddress(params.Multicall3Address)
-		if addr == (common.Address{}) {
-			log.Warn().
-				Str("address", params.Multicall3Address).
-				Msg("invalid multicall3 address provided, will try to detect or deploy multicall3")
-		}
-	}
-
-	multicall3Addr, _ = util.IsMulticall3Supported(ctx, c, true, tops, multicall3Addr)
+	multicall3Addr := resolveMulticall3(ctx, c, tops, params.Multicall3Address)
 	if multicall3Addr != nil {
 		log.Info().
 			Stringer("address", multicall3Addr).
@@ -114,6 +104,34 @@ func runFunding(ctx context.Context) error {
 
 	log.Info().Msgf("Total execution time: %s", time.Since(startTime))
 	return nil
+}
+
+// resolveMulticall3 returns the multicall3 contract to fund wallets with, or
+// nil when there is none. A contract at customAddress is used when there is
+// one. Otherwise the canonical address is checked and, if it is empty too,
+// multicall3 is deployed.
+func resolveMulticall3(ctx context.Context, c *ethclient.Client, tops *bind.TransactOpts, customAddress string) *common.Address {
+	if len(customAddress) > 0 {
+		addr := common.HexToAddress(customAddress)
+		if addr == (common.Address{}) {
+			log.Warn().
+				Str("address", customAddress).
+				Msg("invalid multicall3 address provided, will try to detect or deploy multicall3")
+		} else {
+			// The provided address is only looked up. A deployment is left to
+			// the canonical lookup below, so that a wrong address never
+			// deploys a second multicall3 on a chain that already has one.
+			if found, _ := util.IsMulticall3Supported(ctx, c, false, nil, &addr); found != nil {
+				return found
+			}
+			log.Warn().
+				Stringer("address", addr).
+				Msg("no multicall3 contract found at the provided address, will try to detect or deploy multicall3")
+		}
+	}
+
+	multicall3Addr, _ := util.IsMulticall3Supported(ctx, c, true, tops, nil)
+	return multicall3Addr
 }
 
 func getAddressesAndKeysFromKeyFile(keyFilePath string) ([]common.Address, []*ecdsa.PrivateKey, error) {
