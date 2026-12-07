@@ -24,6 +24,10 @@ type BlockCache struct {
 	Header *types.Header
 	Body   *eth.BlockBody
 	TD     *big.Int
+	// BodyRoot is the bodyRoot of Body, set with it, so a body cached before
+	// its header can be checked against the header when it arrives without
+	// decoding the body again.
+	BodyRoot common.Hash
 }
 
 // ConnsOptions contains configuration options for creating a new Conns manager.
@@ -67,6 +71,10 @@ type Conns struct {
 	// to avoid duplicate writes and requests.
 	blocks *ds.LRU[common.Hash, BlockCache]
 
+	// bodies keeps block bodies out of the database until they have been
+	// checked against their header.
+	bodies *bodyGate
+
 	// txs caches transactions for serving to peers and duplicate detection
 	txs *ds.LRU[common.Hash, *types.Transaction]
 
@@ -94,8 +102,12 @@ type Conns struct {
 	shouldBroadcastBlocks      bool
 	shouldBroadcastBlockHashes bool
 
-	// txBroadcastCh is a buffered channel for async transaction broadcast
+	// txBroadcastCh is a buffered channel for async transaction broadcast.
+	// closeMu and closed keep EnqueueTxBroadcast from sending on it once Close
+	// has closed it: the RPC server keeps serving while the sensor shuts down.
 	txBroadcastCh chan types.Transactions
+	closeMu       sync.RWMutex
+	closed        bool
 	// txBatchTimeout is the timeout for batching transactions before broadcast
 	txBatchTimeout time.Duration
 	// maxTxPacketSize is the target size in bytes for transaction broadcast packets
@@ -117,6 +129,21 @@ type Conns struct {
 
 	// metrics tracks broadcast-related Prometheus metrics
 	metrics *metrics
+
+	// ended holds sessions whose protocol has returned until the p2p server
+	// reports why the peer was dropped.
+	ended *endedSessions
+
+	// running counts eth protocol connections that haven't finished, including
+	// ones still in the status exchange (see WaitForPeers).
+	running atomic.Int64
+
+	// stoppingAt is when shutdown began, nil before (see BeginShutdown).
+	stoppingAt atomic.Pointer[time.Time]
+
+	// changed wakes WaitForPeers when a connection finishes or a held session
+	// gets its drop event.
+	changed chan struct{}
 }
 
 // setConnsDefaults sets default values for any unset options.
@@ -156,6 +183,7 @@ func NewConns(opts ConnsOptions) *Conns {
 	c := &Conns{
 		conns:                      make(map[string]*conn),
 		blocks:                     ds.NewLRU[common.Hash, BlockCache](opts.BlocksCache),
+		bodies:                     newBodyGate(bodyGateOptions(opts.BlocksCache)),
 		txs:                        ds.NewLRU[common.Hash, *types.Transaction](opts.TxsCache),
 		announcedTxs:               ds.NewLRU[common.Hash, struct{}](opts.TxsCache),
 		knownTxsBloom:              opts.KnownTxsBloom,
@@ -174,6 +202,8 @@ func NewConns(opts ConnsOptions) *Conns {
 		cacheOnlyValidated:         opts.CacheOnlyValidatedBlocks,
 		txValidator:                opts.TxValidator,
 		metrics:                    newMetrics(),
+		ended:                      newEndedSessions(),
+		changed:                    make(chan struct{}, 1),
 	}
 
 	for i := 0; i < opts.BroadcastWorkers; i++ {
@@ -470,11 +500,23 @@ func (c *Conns) pullTxBatch() (types.Transactions, []common.Hash) {
 
 // EnqueueTxBroadcast adds transactions to the broadcast channel for async sending.
 func (c *Conns) EnqueueTxBroadcast(txs types.Transactions) {
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+	if c.closed {
+		return
+	}
 	c.txBroadcastCh <- txs
 }
 
-// Close stops the broadcast worker.
+// Close stops the broadcast worker. Transactions enqueued afterwards are
+// dropped.
 func (c *Conns) Close() {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.closed {
+		return
+	}
+	c.closed = true
 	close(c.txBroadcastCh)
 }
 
@@ -513,9 +555,12 @@ func (c *Conns) BroadcastTxHashes(hashes []common.Hash) int {
 
 // BroadcastBlock broadcasts a full block to peers that don't already know
 // about it and returns the number of peers the block was successfully sent to.
-// If broadcast flags are disabled, this is a no-op.
-func (c *Conns) BroadcastBlock(block *types.Block, td *big.Int) int {
-	if !c.shouldBroadcastBlocks || block == nil {
+// The block is sent as its header and body, the body exactly as cached: a
+// types.Block cannot hold Bor state-sync transactions, so re-encoding one would
+// send a body that does not match its header. If broadcast flags are disabled,
+// this is a no-op.
+func (c *Conns) BroadcastBlock(block *types.Block, body *eth.BlockBody, td *big.Int) int {
+	if !c.shouldBroadcastBlocks || block == nil || body == nil {
 		return 0
 	}
 
@@ -536,9 +581,9 @@ func (c *Conns) BroadcastBlock(block *types.Block, td *big.Int) int {
 				return
 			}
 
-			packet := NewBlockPacket{Block: block, TD: td}
-			peer.countMsgSent(packet.Name(), 1)
-			if err := ethp2p.Send(peer.rw, eth.NewBlockMsg, &packet); err != nil {
+			packet := newBlockFromBody(block.Header(), body, td)
+			peer.countMsgSent((*NewBlockPacket)(nil).Name(), 1)
+			if err := ethp2p.Send(peer.rw, eth.NewBlockMsg, packet); err != nil {
 				peer.logger.Debug().Err(err).Uint64("number", block.Number().Uint64()).Msg("Failed to send block")
 				return
 			}
@@ -781,7 +826,7 @@ func (c *Conns) UpdateHeadBlock(packet NewBlockPacket) bool {
 
 // GetPeerMessages returns a snapshot of message counts for a specific peer.
 // Returns nil if the peer is not found.
-func (c *Conns) GetPeerMessages(peerID string) *PeerMessages {
+func (c *Conns) GetPeerMessages(peerID string) *PeerMessageCounts {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/0xPolygon/polygon-cli/p2p/bortx"
 	"github.com/0xPolygon/polygon-cli/util"
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
@@ -21,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/rs/zerolog/log"
 )
 
@@ -29,11 +31,19 @@ import (
 // inserts. Buffers are fixed-size and drop-on-full so a slow database can never
 // stall the sensor or exhaust memory.
 const (
-	chFlushInterval = 1 * time.Second
-	chFlushTimeout  = 30 * time.Second
-	// chMaxFlushAttempts bounds retries of a failed batch insert. Each retry is
-	// immediate with a fresh connection, recovering from stale-connection and
-	// transient errors without delaying shutdown.
+	// DefaultClickHouseFlushInterval is how often each batcher flushes when its
+	// batch is not yet full. It was 1s, which with seven sensors meant ~5 inserts a
+	// second per table of 1 to a few hundred rows each; every insert is a new part,
+	// and merging those parts back together was most of the ClickHouse VM's CPU.
+	// Rows reach ClickHouse up to this much later; HasBlock also checks
+	// pendingBlocks, so the sensor's own backfill check is unaffected.
+	DefaultClickHouseFlushInterval = 5 * time.Second
+	chFlushTimeout                 = 30 * time.Second
+	// chMaxFlushAttempts bounds attempts at a failed batch insert. Each retry
+	// is immediate and takes the next pooled (or a new) connection, so it can
+	// recover from a stale connection or a transient error, though several
+	// stale pooled connections can use up every attempt. Each attempt can take
+	// up to chFlushTimeout, so one flush can take up to 90s.
 	chMaxFlushAttempts = 3
 	chBlockBatch       = 5000
 	chBlockBodyBatch   = 5000
@@ -42,6 +52,13 @@ const (
 	chTxBatch          = 20000
 	chTxEventBatch     = 50000
 	chPeerBatch        = 2000
+	// A flush writes about 8 rows per connected peer (one per message type and
+	// direction seen in the window), so one batch holds several flushes of a
+	// sensor at its default peer limit.
+	chPeerMessageBatch = 50000
+	chPeerSessionBatch = 2000
+	// One row per peer snapshot, so a batch is never close to full.
+	chSensorBatch = 100
 	// How often to restate that the backend is unreachable.
 	chUnavailableWarnInterval = 1 * time.Minute
 	// chHasBlockTimeout bounds the HasBlock point lookup. It runs synchronously in
@@ -49,6 +66,10 @@ const (
 	// stall that peer for the pool's dial timeout on every block. An indexed lookup
 	// against a healthy backend is far below this.
 	chHasBlockTimeout = 2 * time.Second
+	// chPendingBlocks bounds the set of recently enqueued block hashes HasBlock
+	// consults. It only needs to span one flush interval, a handful of blocks plus
+	// any parents backfilled in that time.
+	chPendingBlocks = 1024
 )
 
 // Event sources, so consumers can tell a hash announcement from a delivered
@@ -83,6 +104,17 @@ type ClickHouse struct {
 	shouldWriteTransactionEvents     bool
 	shouldWriteFirstTransactionEvent bool
 	shouldWritePeers                 bool
+	shouldWritePeerMessages          bool
+	shouldWritePeerSessions          bool
+	shouldWriteSensor                bool
+	flushInterval                    time.Duration
+
+	// pendingBlocks holds hashes of recently enqueued block rows. A row sits in its
+	// batcher for up to flushInterval before ClickHouse can see it, and without this
+	// HasBlock would report a just-written parent as missing and trigger a needless
+	// backfill. Entries outlive the flush, which is harmless: the row is stored by
+	// then, or its insert failed after retries and the block is lost either way.
+	pendingBlocks *lru.Cache
 
 	blocks      *rowBatcher[chBlock]
 	blockBodies *rowBatcher[chBlockBody]
@@ -92,6 +124,9 @@ type ClickHouse struct {
 	txs         *rowBatcher[chTx]
 	txEvt       *rowBatcher[chTxEvent]
 	peers       *rowBatcher[chPeerSnapshot]
+	peerMsgs    *rowBatcher[chPeerMessages]
+	sessions    *rowBatcher[PeerSession]
+	sensor      *rowBatcher[SensorInfo]
 
 	// discarded approximates the rows dropped because the backend was never
 	// reachable, so the periodic warning can say roughly how much has been lost. It
@@ -124,12 +159,18 @@ type ClickHouseOptions struct {
 	ShouldWriteTransactionEvents     bool
 	ShouldWriteFirstTransactionEvent bool
 	ShouldWritePeers                 bool
+	ShouldWritePeerMessages          bool
+	ShouldWritePeerSessions          bool
+	ShouldWriteSensor                bool
+	// FlushInterval is how often batchers flush a partial batch. Zero means
+	// DefaultClickHouseFlushInterval.
+	FlushInterval time.Duration
 }
 
 // NewClickHouse connects to ClickHouse, verifies connectivity, and starts the
 // background batch flushers. Callers should defer Close to drain buffered rows
 // on shutdown. If the connection cannot be established the returned Database
-// no-ops all writes (mirroring the Datastore backend) so the sensor keeps running.
+// no-ops all writes so the sensor keeps running.
 func NewClickHouse(ctx context.Context, opts ClickHouseOptions) Database {
 	c := &ClickHouse{
 		sensorID:                         opts.SensorID,
@@ -142,7 +183,16 @@ func NewClickHouse(ctx context.Context, opts ClickHouseOptions) Database {
 		shouldWriteTransactionEvents:     opts.ShouldWriteTransactionEvents,
 		shouldWriteFirstTransactionEvent: opts.ShouldWriteFirstTransactionEvent,
 		shouldWritePeers:                 opts.ShouldWritePeers,
+		shouldWritePeerMessages:          opts.ShouldWritePeerMessages,
+		shouldWritePeerSessions:          opts.ShouldWritePeerSessions,
+		shouldWriteSensor:                opts.ShouldWriteSensor,
+		flushInterval:                    opts.FlushInterval,
 	}
+	if c.flushInterval <= 0 {
+		c.flushInterval = DefaultClickHouseFlushInterval
+	}
+	// lru.New only errors on a non-positive size.
+	c.pendingBlocks, _ = lru.New(chPendingBlocks)
 
 	conn, err := connectClickHouse(ctx, opts.DSN)
 	if err != nil {
@@ -199,14 +249,35 @@ func (c *ClickHouse) Close() error {
 // surface an unreachable backend in the logs; the ping result does not gate the
 // returned connection, so a nil error does not mean ClickHouse is reachable.
 func connectClickHouse(ctx context.Context, dsn string) (driver.Conn, error) {
+	conn, err := openClickHouse(dsn)
+	if err != nil {
+		return nil, err
+	}
+
+	// Diagnostic, not fatal. Open does no I/O -- the pool dials lazily and replaces
+	// broken connections, and every flush already retries (newInsertBatcher) -- so a
+	// backend that is not up *yet* recovers once it is. Failing here instead returns
+	// a no-op instance that nothing reconnects, which discarded every row when the
+	// sensors started before ClickHouse finished binding.
+	if err := conn.Ping(ctx); err != nil {
+		log.Warn().Err(err).
+			Msg("Could not ping ClickHouse at startup; continuing, the connection pool will retry on first write")
+	}
+	return conn, nil
+}
+
+// openClickHouse parses dsn, applies the writer defaults it omits, and opens a
+// connection pool. Open does no I/O, so the pool is not known to be reachable.
+func openClickHouse(dsn string) (driver.Conn, error) {
 	chOpts, err := clickhouse.ParseDSN(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("could not parse ClickHouse DSN: %w", err)
 	}
 
-	// Writer-friendly defaults when the DSN omits them: LZ4 compression is a
-	// network win on the wide blocks table, and the pool is sized for the
-	// concurrent per-table flushers plus the occasional query.
+	// Defaults for the sensor's writer when the DSN omits them: LZ4 compression
+	// is a network win on the wide blocks table, and the pool is sized for the
+	// concurrent per-table flushers plus the occasional query. ClickHouseNodeList
+	// uses them too; one query needs no more.
 	if chOpts.Compression == nil {
 		chOpts.Compression = &clickhouse.Compression{Method: clickhouse.CompressionLZ4}
 	}
@@ -218,8 +289,9 @@ func connectClickHouse(ctx context.Context, dsn string) (driver.Conn, error) {
 	}
 	// The driver's 30s default would consume a whole chFlushTimeout window on a
 	// single dial against a down backend, and it is the ceiling on how long any
-	// operation waits for a fresh pool connection. Both callers here would rather
-	// fail fast: flushes retry on the next tick, and HasBlock degrades to true.
+	// operation waits for a fresh pool connection. Every caller would rather fail
+	// fast: flushes retry on the next tick, HasBlock degrades to true, and
+	// ClickHouseNodeList reports the error.
 	if chOpts.DialTimeout == 0 {
 		chOpts.DialTimeout = 5 * time.Second
 	}
@@ -227,16 +299,6 @@ func connectClickHouse(ctx context.Context, dsn string) (driver.Conn, error) {
 	conn, err := clickhouse.Open(chOpts)
 	if err != nil {
 		return nil, fmt.Errorf("could not connect to ClickHouse: %w", err)
-	}
-
-	// Diagnostic, not fatal. Open does no I/O -- the pool dials lazily and replaces
-	// broken connections, and every flush already retries (newInsertBatcher) -- so a
-	// backend that is not up *yet* recovers once it is. Failing here instead returns
-	// a no-op instance that nothing reconnects, which discarded every row on a whole
-	// sensor fleet that started 12s before ClickHouse finished binding.
-	if err := conn.Ping(ctx); err != nil {
-		log.Warn().Err(err).
-			Msg("Could not ping ClickHouse at startup; continuing, the connection pool will retry on first write")
 	}
 	return conn, nil
 }
@@ -285,13 +347,39 @@ func (c *ClickHouse) startBatchers(ctx context.Context) {
 		func(b driver.Batch, r chPeerSnapshot) error {
 			return b.Append(c.sensorID, r.nodeID, r.name, r.url, r.caps, r.seenAt)
 		})
+	// The peer traffic batchers are off by default and their buffers are large,
+	// so they are only created when their writes are on; the Write methods return
+	// before touching them otherwise.
+	if c.shouldWritePeerMessages {
+		c.peerMsgs = newInsertBatcher(ctx, c, "peer_messages", chPeerMessageBatch,
+			"INSERT INTO peer_messages (sensor_id, node_id, window_start, window_end, direction, msg, messages, packets, bytes)",
+			func(b driver.Batch, r chPeerMessages) error {
+				return b.Append(c.sensorID, r.nodeID, r.start, r.end, r.key.Direction, r.key.Name,
+					r.counts.Messages, r.counts.Packets, r.counts.Bytes)
+			})
+	}
+	if c.shouldWritePeerSessions {
+		c.sessions = newInsertBatcher(ctx, c, "peer_sessions", chPeerSessionBatch,
+			"INSERT INTO peer_sessions (sensor_id, node_id, name, url, inbound, eth_version, connected_at, disconnected_at, initiator, reason)",
+			func(b driver.Batch, r PeerSession) error {
+				return b.Append(c.sensorID, r.NodeID, r.Name, r.URL, r.Inbound, uint8(r.EthVersion),
+					r.ConnectedAt, r.DisconnectedAt, r.Initiator, r.Reason)
+			})
+	}
+	if c.shouldWriteSensor {
+		c.sensor = newInsertBatcher(ctx, c, "sensors", chSensorBatch,
+			"INSERT INTO sensors (sensor_id, node_id, url, version, network_id, started_at, seen_at)",
+			func(b driver.Batch, r SensorInfo) error {
+				return b.Append(c.sensorID, r.NodeID, r.URL, r.Version, r.NetworkID, r.StartedAt, r.SeenAt)
+			})
+	}
 }
 
 // newInsertBatcher wraps newRowBatcher with the common flush behaviour: prepare
 // the INSERT, append rows, send, retrying transient failures. Only appendRow
 // varies per table.
 func newInsertBatcher[T any](ctx context.Context, c *ClickHouse, name string, maxRows int, query string, appendRow func(driver.Batch, T) error) *rowBatcher[T] {
-	return newRowBatcher(ctx, &c.wg, name, maxRows, func(rows []T) error {
+	return newRowBatcher(ctx, &c.wg, name, maxRows, c.flushInterval, func(rows []T) error {
 		var err error
 		for attempt := 1; attempt <= chMaxFlushAttempts; attempt++ {
 			if err = flushBatch(c.conn, query, rows, appendRow); err == nil {
@@ -423,6 +511,15 @@ type chPeerSnapshot struct {
 	seenAt time.Time
 }
 
+// chPeerMessages is one (direction, msg) row of a peer's traffic window.
+type chPeerMessages struct {
+	nodeID string
+	start  time.Time
+	end    time.Time
+	key    PeerMessageKey
+	counts MessageCounts
+}
+
 // --- Database interface ----------------------------------------------------
 
 // recordsBlockEvents reports whether block_events should be written at all.
@@ -447,11 +544,26 @@ func (c *ClickHouse) recordsTxEvents() bool {
 	return c.shouldWriteTransactionEvents || c.shouldWriteFirstTransactionEvent
 }
 
-func (c *ClickHouse) WriteBlock(ctx context.Context, peer *enode.Node, block *types.Block, td *big.Int, tfs time.Time) {
+func (c *ClickHouse) WriteBlock(ctx context.Context, peer *enode.Node, block *types.Block, txs *bortx.Body, td *big.Int, tfs time.Time) {
 	if c.conn == nil {
-		// blocks + block_bodies + block_total_difficulty + the event, then one
-		// block_txs and one transactions row per transaction.
-		c.discarded.Add(4 + 2*uint64(len(block.Transactions())))
+		// The same rows the writes below would produce: the event; blocks,
+		// block_bodies, block_total_difficulty and one block_txs row per
+		// transaction; and one transactions row per transaction that is not a Bor
+		// state-sync one.
+		var n uint64
+		if c.recordsBlockEvents() && peer != nil {
+			n++
+		}
+		if c.shouldWriteBlocks {
+			n += 2 + uint64(len(txs.Hashes))
+			if td != nil && td.Sign() > 0 {
+				n++
+			}
+		}
+		if c.shouldWriteTransactions {
+			n += uint64(len(txs.Txs))
+		}
+		c.discarded.Add(n)
 		return
 	}
 	// Which peer announced which total difficulty is an observation, so it rides on
@@ -489,11 +601,11 @@ func (c *ClickHouse) WriteBlock(ctx context.Context, peer *enode.Node, block *ty
 		})
 	}
 	if c.shouldWriteBlocks {
-		c.blocks.add(newChBlock(block.Header()))
-		c.writeBlockBody(block.Hash(), block.Transactions(), block.Uncles(), tfs)
+		c.addBlock(block.Header())
+		c.writeBlockBody(block.Hash(), txs.Hashes, block.Uncles(), tfs)
 	}
 	if c.shouldWriteTransactions {
-		c.writeTxs(block.Transactions(), tfs)
+		c.writeTxs(txs.Txs, tfs)
 	}
 }
 
@@ -504,11 +616,19 @@ func (c *ClickHouse) WriteBlockHeaders(ctx context.Context, headers []*types.Hea
 	// off recorded new_block, body, hash_announce and full_tx but silently dropped
 	// header timing and the backfill marker -- and headers are still requested in
 	// that configuration, so the events were produced and thrown away.
-	if c.conn == nil {
-		c.discarded.Add(uint64(len(headers)))
+	if !c.shouldWriteBlocks && !c.recordsBlockEvents() {
 		return
 	}
-	if !c.shouldWriteBlocks && !c.recordsBlockEvents() {
+	if c.conn == nil {
+		// A blocks row and an event per header, as enabled.
+		var perHeader uint64
+		if c.shouldWriteBlocks {
+			perHeader++
+		}
+		if c.recordsBlockEvents() {
+			perHeader++
+		}
+		c.discarded.Add(perHeader * uint64(len(headers)))
 		return
 	}
 	source := srcHeader
@@ -519,7 +639,7 @@ func (c *ClickHouse) WriteBlockHeaders(ctx context.Context, headers []*types.Hea
 		// A header row is complete on its own: the fields it cannot carry (tx/uncle
 		// counts) live in block_bodies, so this path can never overwrite them.
 		if c.shouldWriteBlocks {
-			c.blocks.add(newChBlock(h))
+			c.addBlock(h)
 		}
 		if c.recordsBlockEvents() {
 			c.blockEvt.add(chBlockEvent{
@@ -533,36 +653,48 @@ func (c *ClickHouse) WriteBlockHeaders(ctx context.Context, headers []*types.Hea
 	}
 }
 
-func (c *ClickHouse) WriteBlockBody(ctx context.Context, body *eth.BlockBody, ann BlockAnnouncement, tfs time.Time) {
+// WriteBlockBodyArrival records the body event. Like the header sources it
+// carries no peer -- the sensor requested the body -- so it is excluded from the
+// propagation rollup, but it makes "which sensor got the body, and when"
+// answerable. It is written on arrival, whether or not the body later checks
+// out against its header, because the arrival is an observation either way.
+func (c *ClickHouse) WriteBlockBodyArrival(ctx context.Context, ann BlockAnnouncement, tfs time.Time) {
+	if !c.recordsBlockEvents() {
+		return
+	}
 	if c.conn == nil {
 		c.discarded.Add(1)
 		return
 	}
-	hash := ann.Hash
+	c.blockEvt.add(chBlockEvent{
+		blockNumber:     ann.Number,
+		blockHash:       ann.Hash.Hex(),
+		source:          srcBody,
+		seenAt:          tfs,
+		totalDifficulty: big.NewInt(0),
+	})
+}
 
-	// The body arrived: that is true whether or not it decodes, so the event is
-	// recorded first. Like the header sources it carries no peer -- the sensor
-	// requested it -- so it is excluded from the propagation rollup, but it makes
-	// "which sensor got the body, and when" answerable. Recording it first also
-	// keeps the two decode-failure paths below consistent: previously a failed
-	// transaction decode skipped the event while a failed uncle decode kept it.
-	if c.recordsBlockEvents() {
-		c.blockEvt.add(chBlockEvent{
-			blockNumber:     ann.Number,
-			blockHash:       hash.Hex(),
-			source:          srcBody,
-			seenAt:          tfs,
-			totalDifficulty: big.NewInt(0),
-		})
-	}
-
-	txs, err := body.Transactions.Items()
-	if err != nil {
-		// Nothing downstream is derivable: block_bodies needs the count, block_txs
-		// and transactions need the transactions themselves.
-		log.Error().Err(err).Str("hash", hash.Hex()).Msg("Failed to decode transactions from block body")
+func (c *ClickHouse) WriteBlockBody(ctx context.Context, body *eth.BlockBody, txs *bortx.Body, ann BlockAnnouncement, tfs time.Time) {
+	if c.conn == nil {
+		// block_bodies (skipped below when the uncles do not decode) plus one
+		// block_txs row per transaction, and one transactions row per transaction
+		// that is not a Bor state-sync one, counting only the tables this sensor
+		// writes.
+		var n uint64
+		if c.shouldWriteBlocks {
+			n += uint64(len(txs.Hashes))
+			if _, err := body.Uncles.Items(); err == nil {
+				n++
+			}
+		}
+		if c.shouldWriteTransactions {
+			n += uint64(len(txs.Txs))
+		}
+		c.discarded.Add(n)
 		return
 	}
+	hash := ann.Hash
 
 	// Each fact is skipped exactly when ITS inputs are undecodable, no wider.
 	// block_bodies carries uncle facts, so a failed uncle decode skips only that
@@ -577,22 +709,22 @@ func (c *ClickHouse) WriteBlockBody(ctx context.Context, body *eth.BlockBody, an
 	}
 	if c.shouldWriteBlocks {
 		if uncleErr == nil {
-			c.writeBlockBody(hash, txs, uncles, tfs)
+			c.writeBlockBody(hash, txs.Hashes, uncles, tfs)
 		} else {
-			c.writeBlockTxs(hash, txs, tfs)
+			c.writeBlockTxs(hash, txs.Hashes, tfs)
 		}
 	}
 	if c.shouldWriteTransactions {
-		c.writeTxs(txs, tfs)
+		c.writeTxs(txs.Txs, tfs)
 	}
 }
 
 func (c *ClickHouse) WriteBlockEvents(ctx context.Context, peer *enode.Node, anns []BlockAnnouncement, tfs time.Time) {
-	if c.conn == nil {
-		c.discarded.Add(uint64(len(anns)))
+	if peer == nil {
 		return
 	}
-	if peer == nil {
+	if c.conn == nil {
+		c.discarded.Add(uint64(len(anns)))
 		return
 	}
 	nodeID := peer.ID().String()
@@ -614,11 +746,11 @@ func (c *ClickHouse) WriteBlockHashFirstSeen(ctx context.Context, peer *enode.No
 }
 
 func (c *ClickHouse) WriteTransactionEvents(ctx context.Context, peer *enode.Node, hashes []common.Hash, tfs time.Time) {
-	if c.conn == nil {
-		c.discarded.Add(uint64(len(hashes)))
+	if peer == nil {
 		return
 	}
-	if peer == nil {
+	if c.conn == nil {
+		c.discarded.Add(uint64(len(hashes)))
 		return
 	}
 	nodeID := peer.ID().String()
@@ -634,7 +766,15 @@ func (c *ClickHouse) WriteTransactionEvents(ctx context.Context, peer *enode.Nod
 
 func (c *ClickHouse) WriteTransactions(ctx context.Context, peer *enode.Node, txs []*types.Transaction, tfs time.Time) {
 	if c.conn == nil {
-		c.discarded.Add(uint64(len(txs)))
+		// A full_tx event and a transactions row per transaction, as enabled.
+		var n uint64
+		if c.recordsTxEvents() && peer != nil {
+			n += uint64(len(txs))
+		}
+		if c.shouldWriteTransactions {
+			n += uint64(len(txs))
+		}
+		c.discarded.Add(n)
 		return
 	}
 	// A delivered body is a distinct event from a hash announcement, and worth
@@ -658,11 +798,11 @@ func (c *ClickHouse) WriteTransactions(ctx context.Context, peer *enode.Node, tx
 }
 
 func (c *ClickHouse) WritePeers(ctx context.Context, peers []*p2p.Peer, tls time.Time) {
-	if c.conn == nil {
-		c.discarded.Add(uint64(len(peers)))
+	if !c.shouldWritePeers {
 		return
 	}
-	if !c.shouldWritePeers {
+	if c.conn == nil {
+		c.discarded.Add(uint64(len(peers)))
 		return
 	}
 	// node_id matches what the event streams record, so peers and events are
@@ -676,6 +816,55 @@ func (c *ClickHouse) WritePeers(ctx context.Context, peers []*p2p.Peer, tls time
 			seenAt: tls,
 		})
 	}
+}
+
+// WritePeerMessages enqueues one row per message type in the window. A window
+// with no traffic writes nothing; peer_sessions records when a peer was
+// connected, so silence is a session with no message rows.
+func (c *ClickHouse) WritePeerMessages(ctx context.Context, peer *enode.Node, window PeerMessageWindow) {
+	if !c.shouldWritePeerMessages {
+		return
+	}
+	if c.conn == nil {
+		c.discarded.Add(uint64(len(window.Counts)))
+		return
+	}
+	nodeID := peer.ID().String()
+	for key, counts := range window.Counts {
+		c.peerMsgs.add(chPeerMessages{
+			nodeID: nodeID,
+			start:  window.Start,
+			end:    window.End,
+			key:    key,
+			counts: counts,
+		})
+	}
+}
+
+// WritePeerSession enqueues an ended peer session.
+func (c *ClickHouse) WritePeerSession(ctx context.Context, session PeerSession) {
+	if !c.shouldWritePeerSessions {
+		return
+	}
+	if c.conn == nil {
+		c.discarded.Add(1)
+		return
+	}
+	c.sessions.add(session)
+}
+
+// WriteSensor enqueues a row with the sensor's own identity. Every call writes
+// one, so a row lost to an outage is replaced by the next peer snapshot or the
+// shutdown write.
+func (c *ClickHouse) WriteSensor(ctx context.Context, sensor SensorInfo) {
+	if !c.shouldWriteSensor {
+		return
+	}
+	if c.conn == nil {
+		c.discarded.Add(1)
+		return
+	}
+	c.sensor.add(sensor)
 }
 
 // startUnavailableWarning re-logs while the sensor has no connection at all, so the
@@ -713,8 +902,14 @@ func (c *ClickHouse) startUnavailableWarning(ctx context.Context) {
 // The deadline matters because this runs inline in the per-peer message loop on a
 // context with no deadline of its own: an unreachable backend would otherwise block
 // that peer for the driver's dial timeout on every single block.
+// addBlock enqueues a header row and records its hash as pending for HasBlock.
+func (c *ClickHouse) addBlock(h *types.Header) {
+	c.blocks.add(newChBlock(h))
+	c.pendingBlocks.Add(h.Hash(), struct{}{})
+}
+
 func (c *ClickHouse) HasBlock(ctx context.Context, hash common.Hash) bool {
-	if c.conn == nil {
+	if c.conn == nil || c.pendingBlocks.Contains(hash) {
 		return true
 	}
 
@@ -730,6 +925,26 @@ func (c *ClickHouse) HasBlock(ctx context.Context, hash common.Hash) bool {
 		return true
 	}
 	return exists == 1
+}
+
+// ClickHouseNodeList returns the URLs of the most recently seen peers in the
+// sensor database at dsn. Unlike NewClickHouse, which discards everything when
+// it cannot connect so the sensor keeps running, it fails, so an unreachable
+// database is not mistaken for an empty node list.
+func ClickHouseNodeList(ctx context.Context, dsn string, limit int) ([]string, error) {
+	conn, err := openClickHouse(dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			log.Error().Err(err).Msg("Failed to close ClickHouse connection")
+		}
+	}()
+	if err := conn.Ping(ctx); err != nil {
+		return nil, fmt.Errorf("ping ClickHouse: %w", err)
+	}
+	return (&ClickHouse{conn: conn}).NodeList(ctx, limit)
 }
 
 // NodeList returns the most recently seen peers' enode URLs, from the narrow
@@ -749,17 +964,18 @@ func (c *ClickHouse) NodeList(ctx context.Context, limit int) ([]string, error) 
 		}
 	}()
 
+	// A node list is returned whole or not at all, so a row that cannot be read
+	// fails the call rather than silently shortening the list.
 	nodelist := []string{}
 	for rows.Next() {
-		var peerID string
-		if err := rows.Scan(&peerID); err != nil {
-			log.Error().Err(err).Msg("Failed to scan peer_id")
-			continue
+		var url string
+		if err := rows.Scan(&url); err != nil {
+			return nil, fmt.Errorf("scan node list url: %w", err)
 		}
-		nodelist = append(nodelist, peerID)
+		nodelist = append(nodelist, url)
 	}
 	if err := rows.Err(); err != nil {
-		return nodelist, fmt.Errorf("iterate node list: %w", err)
+		return nil, fmt.Errorf("iterate node list: %w", err)
 	}
 	return nodelist, nil
 }
@@ -773,7 +989,10 @@ func (c *ClickHouse) ShouldWriteTransactionEvents() bool { return c.shouldWriteT
 func (c *ClickHouse) ShouldWriteFirstTransactionEvent() bool {
 	return c.shouldWriteFirstTransactionEvent
 }
-func (c *ClickHouse) ShouldWritePeers() bool { return c.shouldWritePeers }
+func (c *ClickHouse) ShouldWritePeers() bool        { return c.shouldWritePeers }
+func (c *ClickHouse) ShouldWritePeerMessages() bool { return c.shouldWritePeerMessages }
+func (c *ClickHouse) ShouldWritePeerSessions() bool { return c.shouldWritePeerSessions }
+func (c *ClickHouse) ShouldWriteSensor() bool       { return c.shouldWriteSensor }
 
 // --- helpers ---------------------------------------------------------------
 
@@ -851,31 +1070,34 @@ func newChBlock(h *types.Header) chBlock {
 // Deliberately stores no encoded block size: it is only knowable from a full
 // NewBlock, not from a body delivered on its own, so it is not a function of the
 // hash and two sensors could write differing rows for one block.
-func (c *ClickHouse) writeBlockBody(hash common.Hash, txs []*types.Transaction, uncles []*types.Header, tfs time.Time) {
+// writeBlockBody records the body facts. txHashes holds every transaction in body
+// order, Bor state-sync transactions included, so tx_count and every block_txs
+// tx_index match the chain.
+func (c *ClickHouse) writeBlockBody(hash common.Hash, txHashes []common.Hash, uncles []*types.Header, tfs time.Time) {
 	uncleHashes := make([]string, 0, len(uncles))
 	for _, u := range uncles {
 		uncleHashes = append(uncleHashes, u.Hash().Hex())
 	}
 	c.blockBodies.add(chBlockBody{
 		hash:       hash.Hex(),
-		txCount:    uint32(len(txs)),
+		txCount:    uint32(len(txHashes)),
 		uncleCount: uint16(len(uncles)),
 		uncles:     uncleHashes,
 	})
-	c.writeBlockTxs(hash, txs, tfs)
+	c.writeBlockTxs(hash, txHashes, tfs)
 }
 
 // writeBlockTxs records the ordered block -> transaction mapping alone, for the
 // case where the body facts row cannot be written (undecodable uncles) but the
 // transactions decoded fine.
-func (c *ClickHouse) writeBlockTxs(hash common.Hash, txs []*types.Transaction, tfs time.Time) {
+func (c *ClickHouse) writeBlockTxs(hash common.Hash, txHashes []common.Hash, tfs time.Time) {
 	blockHash := hash.Hex()
 	seenDate := tfs.UTC().Truncate(24 * time.Hour)
-	for i, tx := range txs {
+	for i, txHash := range txHashes {
 		c.blockTxs.add(chBlockTx{
 			blockHash: blockHash,
 			txIndex:   uint32(i),
-			txHash:    tx.Hash().Hex(),
+			txHash:    txHash.Hex(),
 			seenDate:  seenDate,
 		})
 	}
@@ -931,23 +1153,25 @@ func (c *ClickHouse) writeTxs(txs []*types.Transaction, tfs time.Time) {
 // --- batching --------------------------------------------------------------
 
 // rowBatcher buffers rows and flushes them in bulk when the buffer reaches
-// maxRows or on a fixed interval. add is non-blocking: rows are dropped and
+// maxRows or every interval. add is non-blocking: rows are dropped and
 // counted when the fixed-size buffer is full, so a slow database never stalls
 // the sensor hot path.
 type rowBatcher[T any] struct {
-	name    string
-	in      chan T
-	maxRows int
-	flush   func([]T) error
-	dropped atomic.Uint64
+	name     string
+	in       chan T
+	maxRows  int
+	interval time.Duration
+	flush    func([]T) error
+	dropped  atomic.Uint64
 }
 
-func newRowBatcher[T any](ctx context.Context, wg *sync.WaitGroup, name string, maxRows int, flush func([]T) error) *rowBatcher[T] {
+func newRowBatcher[T any](ctx context.Context, wg *sync.WaitGroup, name string, maxRows int, interval time.Duration, flush func([]T) error) *rowBatcher[T] {
 	b := &rowBatcher[T]{
-		name:    name,
-		in:      make(chan T, maxRows*2),
-		maxRows: maxRows,
-		flush:   flush,
+		name:     name,
+		in:       make(chan T, maxRows*2),
+		maxRows:  maxRows,
+		interval: interval,
+		flush:    flush,
 	}
 	wg.Add(1)
 	go func() {
@@ -966,7 +1190,7 @@ func (b *rowBatcher[T]) add(v T) {
 }
 
 func (b *rowBatcher[T]) loop(ctx context.Context) {
-	ticker := time.NewTicker(chFlushInterval)
+	ticker := time.NewTicker(b.interval)
 	defer ticker.Stop()
 
 	buf := make([]T, 0, b.maxRows)

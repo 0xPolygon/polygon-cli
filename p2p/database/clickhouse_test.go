@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"net"
 	"os"
@@ -16,6 +17,9 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/p2p/enode"
+	"github.com/ethereum/go-ethereum/rlp"
+
+	"github.com/0xPolygon/polygon-cli/p2p/bortx"
 )
 
 // Test block heights live in a reserved band far above any real chain head, one
@@ -35,6 +39,7 @@ const (
 	heightTotalDiff       = 900_000_050
 	heightLowercase       = 900_000_060
 	heightHeaderEvents    = 900_000_070
+	heightStateSync       = 900_000_080
 )
 
 // cleanupTestHeights removes everything the given test heights produced, in
@@ -209,7 +214,7 @@ func TestClickHouseWrites(t *testing.T) {
 	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{tx}})
 	peer := testPeer(t)
 
-	db.WriteBlock(ctx, peer, block, big.NewInt(100), now)
+	db.WriteBlock(ctx, peer, block, txsOf(t, block), big.NewInt(100), now)
 	db.WriteTransactions(ctx, peer, []*types.Transaction{tx}, now)
 	db.WritePeers(ctx, nil, now) // empty peer slice is fine; exercises the path
 
@@ -323,7 +328,7 @@ func TestClickHouseHeaderDoesNotClobberBody(t *testing.T) {
 
 	// Full block first, then the same header again a second later -- the ordering
 	// that used to lose the counts.
-	db.WriteBlock(ctx, peer, block, big.NewInt(100), now)
+	db.WriteBlock(ctx, peer, block, txsOf(t, block), big.NewInt(100), now)
 	db.WriteBlockHeaders(ctx, []*types.Header{block.Header()}, now.Add(time.Second), true)
 
 	if cerr := db.Close(); cerr != nil {
@@ -449,7 +454,7 @@ func TestClickHouseProductionFlagsRecordProvenance(t *testing.T) {
 	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{tx}})
 	peer := testPeer(t)
 
-	db.WriteBlock(ctx, peer, block, big.NewInt(555), now)
+	db.WriteBlock(ctx, peer, block, txsOf(t, block), big.NewInt(555), now)
 	db.WriteBlockHeaders(ctx, []*types.Header{header}, now, false)
 	db.WriteTransactions(ctx, peer, []*types.Transaction{tx}, now)
 
@@ -545,7 +550,7 @@ func TestClickHouseTotalDifficultySurvivesEventExpiry(t *testing.T) {
 	block := types.NewBlockWithHeader(header)
 	wantTD := big.NewInt(987654321)
 
-	db.WriteBlock(ctx, testPeer(t), block, wantTD, now)
+	db.WriteBlock(ctx, testPeer(t), block, txsOf(t, block), wantTD, now)
 	if cerr := db.Close(); cerr != nil {
 		t.Fatalf("close db: %v", cerr)
 	}
@@ -620,7 +625,7 @@ func TestAddressesAreStoredLowercase(t *testing.T) {
 	wantFrom := strings.ToLower(crypto.PubkeyToAddress(senderKey.PublicKey).Hex())
 	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{tx}})
 
-	db.WriteBlock(ctx, testPeer(t), block, big.NewInt(1), now)
+	db.WriteBlock(ctx, testPeer(t), block, txsOf(t, block), big.NewInt(1), now)
 	db.WriteTransactions(ctx, testPeer(t), []*types.Transaction{tx}, now)
 	if cerr := db.Close(); cerr != nil {
 		t.Fatalf("close db: %v", cerr)
@@ -771,11 +776,12 @@ func TestUnavailableBackendKeepsWarning(t *testing.T) {
 	tx1 := types.NewTx(&types.LegacyTx{Nonce: uint64(now.UnixNano()), GasPrice: big.NewInt(1), Gas: 21_000, Value: big.NewInt(1)})
 	tx2 := types.NewTx(&types.LegacyTx{Nonce: uint64(now.UnixNano()) + 1, GasPrice: big.NewInt(1), Gas: 21_000, Value: big.NewInt(1)})
 	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{tx1, tx2}})
-	db.WriteBlock(ctx, testPeer(t), block, big.NewInt(1), now)
-	// 4 block-level rows (blocks, block_bodies, block_total_difficulty, the event)
-	// plus block_txs and transactions per transaction.
-	if got := ch.discarded.Load(); got != 8 {
-		t.Fatalf("discarded: want 8 (4 block rows + 2 per tx), got %d", got)
+	db.WriteBlock(ctx, testPeer(t), block, txsOf(t, block), big.NewInt(1), now)
+	// Only block writes are on: blocks, block_bodies, block_total_difficulty and
+	// a block_txs row per transaction. Events and transactions are off, so they
+	// are not counted.
+	if got := ch.discarded.Load(); got != 5 {
+		t.Fatalf("discarded: want 5 (3 block rows + 1 per tx), got %d", got)
 	}
 	// The warner goroutine must be registered with the WaitGroup so Close waits.
 	done := make(chan struct{})
@@ -784,5 +790,281 @@ func TestUnavailableBackendKeepsWarning(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close hung: the warning goroutine is not stopping on cancel")
+	}
+}
+
+// txsOf returns a block's transactions decoded as WriteBlock takes them.
+func txsOf(t *testing.T, block *types.Block) *bortx.Body {
+	t.Helper()
+	list, err := rlp.EncodeToRawList([]*types.Transaction(block.Transactions()))
+	if err != nil {
+		t.Fatalf("encode transactions: %v", err)
+	}
+	txs, err := bortx.DecodeList(&list)
+	if err != nil {
+		t.Fatalf("decode transactions: %v", err)
+	}
+	return txs
+}
+
+// stateSyncTxItem returns a Bor state-sync transaction (type 0x7f) as a block
+// body carries it, and its hash.
+func stateSyncTxItem(t *testing.T, id uint64) (rlp.RawValue, common.Hash) {
+	t.Helper()
+	payload, err := rlp.EncodeToBytes([]struct {
+		ID       uint64
+		Contract common.Address
+		Data     []byte
+		TxHash   common.Hash
+	}{{ID: id, Contract: common.Address{0x01}, Data: []byte{0x02}, TxHash: common.Hash{0x03}}})
+	if err != nil {
+		t.Fatalf("encode state-sync payload: %v", err)
+	}
+	binary := append([]byte{0x7f}, payload...)
+	item, err := rlp.EncodeToBytes(binary)
+	if err != nil {
+		t.Fatalf("encode state-sync item: %v", err)
+	}
+	return item, crypto.Keccak256Hash(binary)
+}
+
+// TestClickHouseWritesBodyWithStateSyncTx is the regression test for blocks Bor
+// produces with a state-sync transaction (type 0x7f) last in the body. go-ethereum
+// cannot decode it, which used to drop the whole block; it must instead count
+// towards tx_count and keep its block_txs index, while only the transactions
+// go-ethereum can decode get a transactions row.
+func TestClickHouseWritesBodyWithStateSyncTx(t *testing.T) {
+	dsn := clickHouseDSN(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	db := newTestClickHouse(t, dsn, ctx)
+
+	now := time.Now().UTC()
+	header, _ := signedHeader(t, heightStateSync, now)
+	tx := types.NewTx(&types.LegacyTx{
+		Nonce:    uint64(now.UnixNano()),
+		GasPrice: big.NewInt(2_000_000_000),
+		Gas:      21_000,
+		Value:    big.NewInt(1),
+	})
+	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{tx}})
+	list, err := rlp.EncodeToRawList([]*types.Transaction(block.Transactions()))
+	if err != nil {
+		t.Fatalf("encode transactions: %v", err)
+	}
+	stateSync, stateSyncHash := stateSyncTxItem(t, uint64(now.UnixNano()))
+	if err = list.AppendRaw(stateSync); err != nil {
+		t.Fatalf("append state-sync tx: %v", err)
+	}
+	txs, err := bortx.DecodeList(&list)
+	if err != nil {
+		t.Fatalf("decode transactions: %v", err)
+	}
+
+	db.WriteBlock(ctx, testPeer(t), block, txs, big.NewInt(1), now)
+	if cerr := db.Close(); cerr != nil {
+		t.Fatalf("close db: %v", cerr)
+	}
+
+	conn := verifyConn(t, dsn)
+	cleanupTestHeights(t, conn, heightStateSync)
+	blockHash := block.Hash().Hex()
+
+	var txCount uint32
+	if err := conn.QueryRow(context.Background(),
+		"SELECT tx_count FROM block_bodies FINAL WHERE hash = ?", blockHash).Scan(&txCount); err != nil {
+		t.Fatalf("scan block_bodies: %v", err)
+	}
+	if txCount != 2 {
+		t.Fatalf("tx_count = %d, want 2 (the state-sync transaction counts)", txCount)
+	}
+
+	var stateSyncIndex uint32
+	if err := conn.QueryRow(context.Background(),
+		"SELECT tx_index FROM block_txs FINAL WHERE block_hash = ? AND tx_hash = ?", blockHash, stateSyncHash.Hex()).Scan(&stateSyncIndex); err != nil {
+		t.Fatalf("scan state-sync block_txs row: %v", err)
+	}
+	if stateSyncIndex != 1 {
+		t.Fatalf("state-sync tx_index = %d, want 1", stateSyncIndex)
+	}
+
+	checkCount(t, conn, "SELECT count() FROM transactions WHERE hash = ?", tx.Hash().Hex())
+	var stateSyncRows uint64
+	if err := conn.QueryRow(context.Background(),
+		"SELECT count() FROM transactions WHERE hash = ?", stateSyncHash.Hex()).Scan(&stateSyncRows); err != nil {
+		t.Fatalf("count state-sync transactions rows: %v", err)
+	}
+	if stateSyncRows != 0 {
+		t.Fatalf("state-sync transaction got %d transactions rows, want 0", stateSyncRows)
+	}
+}
+
+// TestClickHousePeerMessagesAndSessions writes a traffic window and a session
+// and reads them back without FINAL: every column lands where the schema
+// expects it, and a retried insert of the same batch, as newInsertBatcher makes
+// after a failed send, adds no rows.
+func TestClickHousePeerMessagesAndSessions(t *testing.T) {
+	dsn := clickHouseDSN(t)
+	ctx := context.Background()
+	db := NewClickHouse(ctx, ClickHouseOptions{
+		DSN:                     dsn,
+		SensorID:                "test-sensor-peer-messages",
+		ShouldWritePeerMessages: true,
+		ShouldWritePeerSessions: true,
+	})
+
+	peer := testPeer(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	window := PeerMessageWindow{Start: start, End: start.Add(time.Minute), Counts: map[PeerMessageKey]MessageCounts{
+		{Direction: "received", Name: "GetBlockHeaders"}: {Messages: 4, Packets: 4, Bytes: 160},
+		{Direction: "sent", Name: "BlockHeaders"}:        {Messages: 4, Packets: 4, Bytes: 2400},
+	}}
+	db.WritePeerMessages(ctx, peer, window)
+	db.WritePeerSession(ctx, PeerSession{
+		NodeID:         peer.ID().String(),
+		Name:           "bor/v2.0.0",
+		URL:            peer.URLv4(),
+		Inbound:        true,
+		EthVersion:     69,
+		ConnectedAt:    start,
+		DisconnectedAt: start.Add(time.Minute),
+		Initiator:      SessionInitiatorPeer,
+		Reason:         "too many peers",
+	})
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	conn := verifyConn(t, dsn)
+	t.Cleanup(func() {
+		for _, q := range []string{
+			"ALTER TABLE peer_messages DELETE WHERE sensor_id = 'test-sensor-peer-messages' SETTINGS mutations_sync = 1",
+			"ALTER TABLE peer_sessions DELETE WHERE sensor_id = 'test-sensor-peer-messages' SETTINGS mutations_sync = 1",
+		} {
+			if err := conn.Exec(context.Background(), q); err != nil {
+				t.Logf("cleanup: %v", err)
+			}
+		}
+	})
+
+	nodeID := peer.ID().String()
+	rows, err := conn.Query(ctx, `
+		SELECT toString(direction), msg, messages, packets, bytes, toFloat64(window_end - window_start)
+		FROM peer_messages
+		WHERE sensor_id = 'test-sensor-peer-messages' AND node_id = ?
+		ORDER BY direction, msg`, nodeID)
+	if err != nil {
+		t.Fatalf("query peer_messages: %v", err)
+	}
+	var got []string
+	for rows.Next() {
+		var direction, msg string
+		var messages, packets, bytes uint64
+		var seconds float64
+		if err := rows.Scan(&direction, &msg, &messages, &packets, &bytes, &seconds); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, fmt.Sprintf("%s %s %d/%d/%d %.0fs", direction, msg, messages, packets, bytes, seconds))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"received GetBlockHeaders 4/4/160 60s", "sent BlockHeaders 4/4/2400 60s"}
+	if strings.Join(got, "; ") != strings.Join(want, "; ") {
+		t.Fatalf("peer_messages = %v, want %v", got, want)
+	}
+
+	var initiator, reason string
+	var inbound bool
+	var version uint8
+	if err := conn.QueryRow(ctx, `
+		SELECT toString(initiator), reason, inbound, eth_version
+		FROM peer_sessions
+		WHERE sensor_id = 'test-sensor-peer-messages' AND node_id = ?`, nodeID,
+	).Scan(&initiator, &reason, &inbound, &version); err != nil {
+		t.Fatalf("query peer_sessions: %v", err)
+	}
+	if initiator != "peer" || reason != "too many peers" || !inbound || version != 69 {
+		t.Fatalf("session = %s %q inbound=%v eth/%d", initiator, reason, inbound, version)
+	}
+
+	// A retry resends the identical batch, which the tables' deduplication
+	// window drops.
+	retried := []PeerSession{{NodeID: nodeID, ConnectedAt: start.Add(time.Hour), DisconnectedAt: start.Add(2 * time.Hour),
+		Initiator: SessionInitiatorNetwork, Reason: "EOF"}}
+	appendSession := func(b driver.Batch, r PeerSession) error {
+		return b.Append("test-sensor-peer-messages", r.NodeID, r.Name, r.URL, r.Inbound, uint8(r.EthVersion),
+			r.ConnectedAt, r.DisconnectedAt, r.Initiator, r.Reason)
+	}
+	for range 2 {
+		if err := flushBatch(conn, "INSERT INTO peer_sessions", retried, appendSession); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	var sessions uint64
+	if err := conn.QueryRow(ctx, `SELECT count() FROM peer_sessions
+		WHERE sensor_id = 'test-sensor-peer-messages' AND node_id = ?`, nodeID).Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 2 {
+		t.Fatalf("sessions = %d, want 2: the retried batch was not dropped", sessions)
+	}
+}
+
+// TestClickHouseSensor writes the sensor's identity from two runs, as a
+// restart would, each in its own insert and so its own part, and reads back
+// one row per node ID with the later run's seen_at, URL and start.
+func TestClickHouseSensor(t *testing.T) {
+	dsn := clickHouseDSN(t)
+	ctx := context.Background()
+
+	self := testPeer(t)
+	started := time.Now().UTC().Truncate(time.Millisecond)
+	info := SensorInfo{
+		NodeID:    self.ID().String(),
+		URL:       self.URLv4(),
+		Version:   "v0.0.0-test",
+		NetworkID: 137,
+		StartedAt: started,
+		SeenAt:    started,
+	}
+	for i, url := range []string{"enode://local@127.0.0.1:30303", self.URLv4()} {
+		db := NewClickHouse(ctx, ClickHouseOptions{
+			DSN:               dsn,
+			SensorID:          "test-sensor-self",
+			ShouldWriteSensor: true,
+		})
+		info.URL = url
+		info.StartedAt = started.Add(time.Duration(i) * time.Minute)
+		info.SeenAt = info.StartedAt.Add(30 * time.Second)
+		db.WriteSensor(ctx, info)
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+	}
+
+	conn := verifyConn(t, dsn)
+	t.Cleanup(func() {
+		q := "ALTER TABLE sensors DELETE WHERE sensor_id = 'test-sensor-self' SETTINGS mutations_sync = 1"
+		if err := conn.Exec(context.Background(), q); err != nil {
+			t.Logf("cleanup: %v", err)
+		}
+	})
+
+	var rows uint64
+	var url, version string
+	var networkID uint64
+	var startedAt, seenAt time.Time
+	if err := conn.QueryRow(ctx, `
+		SELECT count(), any(url), any(version), any(network_id), any(started_at), any(seen_at)
+		FROM sensors FINAL
+		WHERE sensor_id = 'test-sensor-self' AND node_id = ?`, info.NodeID,
+	).Scan(&rows, &url, &version, &networkID, &startedAt, &seenAt); err != nil {
+		t.Fatalf("query sensors: %v", err)
+	}
+	if rows != 1 || url != self.URLv4() || version != "v0.0.0-test" || networkID != 137 ||
+		!startedAt.Equal(info.StartedAt) || !seenAt.Equal(info.SeenAt) {
+		t.Fatalf("sensors = %d rows, %s %s %d %v %v", rows, url, version, networkID, startedAt, seenAt)
 	}
 }

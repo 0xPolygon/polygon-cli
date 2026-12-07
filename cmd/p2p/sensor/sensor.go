@@ -17,7 +17,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/forkid"
-	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/event"
 	ethp2p "github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/dnsdisc"
 	"github.com/ethereum/go-ethereum/p2p/enode"
@@ -27,6 +27,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 
+	"github.com/0xPolygon/polygon-cli/cmd/version"
 	"github.com/0xPolygon/polygon-cli/flag"
 	"github.com/0xPolygon/polygon-cli/p2p"
 	"github.com/0xPolygon/polygon-cli/p2p/database"
@@ -41,9 +42,8 @@ type (
 		NodesFile                        string
 		StaticNodesFile                  string
 		TrustedNodesFile                 string
-		ProjectID                        string
-		DatabaseID                       string
 		ClickHouseDSN                    string
+		ClickHouseFlushInterval          time.Duration
 		SensorID                         string
 		MaxPeers                         int
 		MaxDatabaseConcurrency           int
@@ -55,6 +55,10 @@ type (
 		ShouldWriteFirstTransactionEvent bool
 		ShouldWritePeers                 bool
 		PeerSnapshotInterval             time.Duration
+		ShouldWritePeerMessages          bool
+		PeerMessagesInterval             time.Duration
+		ShouldWritePeerSessions          bool
+		ShouldWriteSensor                bool
 		ShouldBroadcastTx                bool
 		ShouldBroadcastTxHashes          bool
 		ShouldBroadcastBlocks            bool
@@ -86,7 +90,6 @@ type (
 		ForkID                           []byte
 		DialRatio                        int
 		NAT                              string
-		TTL                              time.Duration
 		DiscoveryDNS                     string
 		Database                         string
 		NoDiscovery                      bool
@@ -111,6 +114,10 @@ var (
 	//go:embed usage.md
 	sensorUsage       string
 	inputSensorParams sensorParams
+
+	// Bound to the deprecated Datastore flags, which are accepted and ignored.
+	deprecatedProjectID, deprecatedDatabaseID string
+	deprecatedTTL                             time.Duration
 )
 
 // SensorCmd represents the sensor command. This is responsible for starting a
@@ -152,33 +159,9 @@ var SensorCmd = &cobra.Command{
 			return errors.New("network ID must be greater than zero")
 		}
 
-		inputSensorParams.privateKey, err = crypto.GenerateKey()
+		inputSensorParams.privateKey, err = p2p.ParsePrivateKey(inputSensorParams.KeyFile, inputSensorParams.PrivateKey)
 		if err != nil {
 			return err
-		}
-
-		if len(inputSensorParams.KeyFile) > 0 {
-			var privateKey *ecdsa.PrivateKey
-			privateKey, err = crypto.LoadECDSA(inputSensorParams.KeyFile)
-
-			if err != nil {
-				log.Warn().Err(err).Msg("Key file was not found, generating a new key file")
-
-				err = crypto.SaveECDSA(inputSensorParams.KeyFile, inputSensorParams.privateKey)
-				if err != nil {
-					return err
-				}
-			} else {
-				inputSensorParams.privateKey = privateKey
-			}
-		}
-
-		if len(inputSensorParams.PrivateKey) > 0 {
-			inputSensorParams.privateKey, err = crypto.HexToECDSA(inputSensorParams.PrivateKey)
-			if err != nil {
-				log.Error().Err(err).Msg("Failed to parse PrivateKey")
-				return err
-			}
 		}
 
 		inputSensorParams.nat, err = nat.Parse(inputSensorParams.NAT)
@@ -203,6 +186,12 @@ var SensorCmd = &cobra.Command{
 		// and the database is open, i.e. a crash loop rather than a startup error.
 		if inputSensorParams.PeerSnapshotInterval <= 0 {
 			return errors.New("--peer-snapshot-interval must be greater than zero")
+		}
+		if inputSensorParams.ClickHouseFlushInterval <= 0 {
+			return errors.New("--clickhouse-flush-interval must be greater than zero")
+		}
+		if inputSensorParams.ShouldWritePeerMessages && inputSensorParams.PeerMessagesInterval <= 0 {
+			return errors.New("--peer-messages-interval must be greater than zero")
 		}
 
 		return nil
@@ -235,7 +224,7 @@ var SensorCmd = &cobra.Command{
 			TD:    rpcBlock.TotalDifficulty.ToBigInt(),
 		}
 
-		peersGauge := p2p.NewPeersGauge()
+		peerMetrics := p2p.NewPeerMetrics()
 		metrics := p2p.NewBlockMetrics(head.Block)
 
 		// When block rebroadcasting is enabled and signer validation is on, load
@@ -351,12 +340,61 @@ var SensorCmd = &cobra.Command{
 		if err = server.Start(); err != nil {
 			return err
 		}
-		defer stopServer(&server)
-		defer conns.Close()
-
-		events := make(chan *ethp2p.PeerEvent)
+		sensor := database.SensorInfo{
+			NodeID:    server.Self().ID().String(),
+			Version:   version.Version,
+			NetworkID: inputSensorParams.NetworkID,
+			StartedAt: time.Now(),
+		}
+		// The URL is only refreshed while the server runs: once it has stopped,
+		// NAT is torn down and its local record is no longer the sensor's address.
+		writeSensor := func(ctx context.Context, running bool) {
+			if !db.ShouldWriteSensor() {
+				return
+			}
+			if running {
+				sensor.URL = server.Self().URLv4()
+			}
+			sensor.SeenAt = time.Now()
+			db.WriteSensor(ctx, sensor)
+		}
+		writeSensor(ctx, true)
+		// Buffered so a slow periodic write in the loop below doesn't stall the
+		// p2p server, which waits for every subscriber to take each event.
+		events := make(chan *ethp2p.PeerEvent, 256)
 		sub := server.SubscribeEvents(events)
-		defer sub.Unsubscribe()
+		writeDroppedSession := func(event *ethp2p.PeerEvent) {
+			if event.Type != ethp2p.PeerEventTypeDrop {
+				return
+			}
+			if session, ok := conns.PeerDropped(event.Peer, event.Error); ok {
+				db.WritePeerSession(ctx, session)
+			}
+		}
+
+		// Runs before the database closes. The whole peer shutdown shares one
+		// peerShutdownTimeout budget, so a healthy database still has time to
+		// flush within a container stop's grace period; a second interrupt cuts
+		// the peer shutdown short, but not the database flush that follows. The
+		// command's context is already cancelled here, so the shutdown context
+		// keeps its values but not its cancellation.
+		defer func() {
+			sctx, stopSignals := signal.NotifyContext(context.WithoutCancel(ctx), syscall.SIGINT, syscall.SIGTERM)
+			defer stopSignals()
+			sctx, cancel := context.WithTimeout(sctx, peerShutdownTimeout)
+			defer cancel()
+			// Last, so seen_at is when the sensor stopped rather than its last
+			// snapshot. sctx may have run out by then; the row only needs enqueuing.
+			defer writeSensor(context.WithoutCancel(ctx), false)
+
+			conns.Close()
+			if !db.ShouldWritePeerMessages() && !db.ShouldWritePeerSessions() {
+				sub.Unsubscribe()
+				stopServer(sctx, &server)
+				return
+			}
+			shutdownPeers(sctx, &server, conns, sub, events, writeDroppedSession, db)
+		}()
 
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -366,6 +404,16 @@ var SensorCmd = &cobra.Command{
 		// and "who is connected now" does not need that resolution.
 		peerSnapshotTicker := time.NewTicker(inputSensorParams.PeerSnapshotInterval)
 		defer peerSnapshotTicker.Stop()
+
+		// Each tick writes every connected peer's message counts since the previous
+		// one; a peer's last window is written when it disconnects. A nil channel
+		// never fires, so with peer messages off there is no tick.
+		var peerMessagesTick <-chan time.Time
+		if inputSensorParams.ShouldWritePeerMessages {
+			peerMessagesTicker := time.NewTicker(inputSensorParams.PeerMessagesInterval)
+			defer peerMessagesTicker.Stop()
+			peerMessagesTick = peerMessagesTicker.C
+		}
 
 		if inputSensorParams.ShouldRunPprof {
 			go handlePprof()
@@ -382,16 +430,21 @@ var SensorCmd = &cobra.Command{
 		for {
 			select {
 			case <-ticker.C:
-				peersGauge.Set(float64(server.PeerCount()))
+				peers := server.Peers()
+				peerMetrics.Update(peers)
 				metrics.Update(conns.HeadBlock().Block, conns.OldestBlock())
-				writePeers(server.Peers())
+				writePeers(peers)
 			case <-peerSnapshotTicker.C:
 				db.WritePeers(ctx, server.Peers(), time.Now())
+				writeSensor(ctx, true)
+			case <-peerMessagesTick:
+				conns.FlushPeerMessages(ctx, time.Now())
 			case <-ctx.Done():
 				log.Info().Msg("Stopping sensor")
 				return nil
 			case event := <-events:
 				log.Debug().Any("event", event).Send()
+				writeDroppedSession(event)
 			case err := <-sub.Err():
 				log.Error().Err(err).Send()
 			}
@@ -411,9 +464,61 @@ func writePeers(peers []*ethp2p.Peer) {
 	}
 }
 
-// stopServer stops the p2p server with a timeout to avoid hanging on shutdown.
-// This is necessary because go-ethereum's discovery shutdown can deadlock.
-func stopServer(server *ethp2p.Server) {
+// peerShutdownTimeout bounds the whole shutdown before the database closes:
+// stopping the p2p server and, when peer traffic or sessions are written,
+// waiting for connections to finish and for their drop events.
+const peerShutdownTimeout = 5 * time.Second
+
+// shutdownPeers stops the p2p server while still recording peer traffic and
+// sessions, until ctx ends. Drop events keep being handled until every
+// connection has finished and every session has had its drop event, so a peer
+// that leaves on its own during shutdown keeps its reason, and the disconnects
+// the sensor makes are recorded as the sensor stopping.
+func shutdownPeers(ctx context.Context, server *ethp2p.Server, conns *p2p.Conns, sub event.Subscription,
+	events <-chan *ethp2p.PeerEvent, writeDroppedSession func(*ethp2p.PeerEvent), db database.Database) {
+	conns.BeginShutdown()
+
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		for {
+			select {
+			case e := <-events:
+				writeDroppedSession(e)
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	conns.DisconnectAll()
+	stopServer(ctx, server)
+	running, held := conns.WaitForPeers(ctx)
+	if running > 0 || held > 0 {
+		log.Warn().Int64("running", running).Int("waiting_for_drop", held).
+			Msg("Peers still disconnecting at shutdown; their last traffic and sessions may not be written")
+	}
+
+	close(done)
+	<-exited
+	sub.Unsubscribe()
+	for drained := false; !drained; {
+		select {
+		case e := <-events:
+			writeDroppedSession(e)
+		default:
+			drained = true
+		}
+	}
+	for _, session := range conns.EndedSessions() {
+		db.WritePeerSession(ctx, session)
+	}
+}
+
+// stopServer stops the p2p server, giving up when ctx ends, because
+// go-ethereum's discovery shutdown can deadlock.
+func stopServer(ctx context.Context, server *ethp2p.Server) {
 	done := make(chan struct{})
 
 	go func() {
@@ -423,7 +528,7 @@ func stopServer(server *ethp2p.Server) {
 
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
 	}
 }
 
@@ -524,22 +629,6 @@ func getLatestBlock(url string) (*rpctypes.RawBlockResponse, error) {
 // on the sensor parameters.
 func newDatabase(ctx context.Context) (database.Database, error) {
 	switch inputSensorParams.Database {
-	case "datastore":
-		return database.NewDatastore(ctx, database.DatastoreOptions{
-			ProjectID:                        inputSensorParams.ProjectID,
-			DatabaseID:                       inputSensorParams.DatabaseID,
-			SensorID:                         inputSensorParams.SensorID,
-			ChainID:                          inputSensorParams.NetworkID,
-			MaxConcurrency:                   inputSensorParams.MaxDatabaseConcurrency,
-			ShouldWriteBlocks:                inputSensorParams.ShouldWriteBlocks,
-			ShouldWriteBlockEvents:           inputSensorParams.ShouldWriteBlockEvents,
-			ShouldWriteFirstBlockEvent:       inputSensorParams.ShouldWriteFirstBlockEvent,
-			ShouldWriteTransactions:          inputSensorParams.ShouldWriteTransactions,
-			ShouldWriteTransactionEvents:     inputSensorParams.ShouldWriteTransactionEvents,
-			ShouldWriteFirstTransactionEvent: inputSensorParams.ShouldWriteFirstTransactionEvent,
-			ShouldWritePeers:                 inputSensorParams.ShouldWritePeers,
-			TTL:                              inputSensorParams.TTL,
-		}), nil
 	case "clickhouse":
 		return database.NewClickHouse(ctx, database.ClickHouseOptions{
 			DSN:                              inputSensorParams.ClickHouseDSN,
@@ -553,6 +642,10 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 			ShouldWriteTransactionEvents:     inputSensorParams.ShouldWriteTransactionEvents,
 			ShouldWriteFirstTransactionEvent: inputSensorParams.ShouldWriteFirstTransactionEvent,
 			ShouldWritePeers:                 inputSensorParams.ShouldWritePeers,
+			ShouldWritePeerMessages:          inputSensorParams.ShouldWritePeerMessages,
+			ShouldWritePeerSessions:          inputSensorParams.ShouldWritePeerSessions,
+			ShouldWriteSensor:                inputSensorParams.ShouldWriteSensor,
+			FlushInterval:                    inputSensorParams.ClickHouseFlushInterval,
 		}), nil
 	case "json":
 		return database.NewJSONDatabase(database.JSONDatabaseOptions{
@@ -564,9 +657,14 @@ func newDatabase(ctx context.Context) (database.Database, error) {
 			ShouldWriteTransactions:      inputSensorParams.ShouldWriteTransactions,
 			ShouldWriteTransactionEvents: inputSensorParams.ShouldWriteTransactionEvents,
 			ShouldWritePeers:             inputSensorParams.ShouldWritePeers,
+			ShouldWritePeerMessages:      inputSensorParams.ShouldWritePeerMessages,
+			ShouldWritePeerSessions:      inputSensorParams.ShouldWritePeerSessions,
+			ShouldWriteSensor:            inputSensorParams.ShouldWriteSensor,
 		}), nil
 	case "none":
 		return database.NoDatabase(), nil
+	case "datastore":
+		return nil, errors.New("the Datastore backend has been removed; use --database=clickhouse with --clickhouse-dsn")
 	default:
 		return nil, fmt.Errorf("invalid database option: %s", inputSensorParams.Database)
 	}
@@ -577,10 +675,17 @@ func init() {
 	f.StringVarP(&inputSensorParams.Bootnodes, "bootnodes", "b", "", "comma separated nodes used for bootstrapping")
 	f.Uint64VarP(&inputSensorParams.NetworkID, "network-id", "n", 0, "filter discovered nodes by this network ID")
 	flag.MarkFlagsRequired(SensorCmd, "network-id")
-	f.StringVarP(&inputSensorParams.ProjectID, "project-id", "p", "", "GCP project ID")
-	f.StringVarP(&inputSensorParams.DatabaseID, "database-id", "d", "", "datastore database ID")
+	// The Datastore backend is retired and --database=datastore is rejected.
+	// These flags only applied to it; they are deprecated and ignored.
+	f.StringVarP(&deprecatedProjectID, "project-id", "p", "", "GCP project ID")
+	f.StringVarP(&deprecatedDatabaseID, "database-id", "d", "", "datastore database ID")
+	flag.MarkDeprecated(SensorCmd, "project-id", "the Datastore backend is retired; use --database=clickhouse")
+	flag.MarkDeprecated(SensorCmd, "database-id", "the Datastore backend is retired; use --database=clickhouse")
 	f.StringVar(&inputSensorParams.ClickHouseDSN, "clickhouse-dsn", "",
 		"ClickHouse DSN, e.g. clickhouse://user:pass@host:9000/sensor (used with --database=clickhouse)")
+	f.DurationVar(&inputSensorParams.ClickHouseFlushInterval, "clickhouse-flush-interval", database.DefaultClickHouseFlushInterval,
+		`how often to flush partially filled ClickHouse batches; lower values make rows
+visible sooner but create more parts for ClickHouse to merge`)
 	f.StringVarP(&inputSensorParams.SensorID, "sensor-id", "s", "", "sensor ID when writing block/tx events")
 	flag.MarkFlagsRequired(SensorCmd, "sensor-id")
 	f.IntVarP(&inputSensorParams.MaxPeers, "max-peers", "m", 2000, "maximum number of peers to connect to")
@@ -601,6 +706,20 @@ will result in less chance of missing data but can significantly increase memory
 	f.DurationVar(&inputSensorParams.PeerSnapshotInterval, "peer-snapshot-interval", 30*time.Second,
 		`how often to persist the connected-peer set (requires --write-peers); lower
 values multiply write volume by up to --max-peers rows per tick`)
+	f.BoolVar(&inputSensorParams.ShouldWritePeerMessages, "write-peer-messages", false,
+		`write per-peer message counts (items, packets and payload bytes per message
+type and direction) to the database every --peer-messages-interval and when a
+peer disconnects`)
+	f.DurationVar(&inputSensorParams.PeerMessagesInterval, "peer-messages-interval", time.Minute,
+		`how often to write per-peer message counts (requires --write-peer-messages);
+each write is one row per message type and direction a peer used`)
+	f.BoolVar(&inputSensorParams.ShouldWritePeerSessions, "write-peer-sessions", false,
+		`write a row per ended peer connection with its connect and disconnect times,
+the disconnect reason, and whether the sensor, the peer, or the network ended it`)
+	f.BoolVar(&inputSensorParams.ShouldWriteSensor, "write-sensor", false,
+		`write sensor's own node ID, enode URL, version and network ID to database at
+startup, every --peer-snapshot-interval and on shutdown, so other sensors can
+tell its rows apart from peers`)
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTx, "broadcast-txs", false, "broadcast full transactions to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastTxHashes, "broadcast-tx-hashes", false, "broadcast transaction hashes to peers")
 	f.BoolVar(&inputSensorParams.ShouldBroadcastBlocks, "broadcast-blocks", false, "broadcast full blocks to peers")
@@ -642,11 +761,11 @@ intrinsic gas, fees); rejected transactions are still cached and written to the 
 	f.StringVar(&inputSensorParams.NAT, "nat", "any", "NAT port mapping mechanism (any|none|upnp|pmp|pmp:<IP>|extip:<IP>)")
 	f.StringVar(&inputSensorParams.StaticNodesFile, "static-nodes", "", "static nodes file")
 	f.StringVar(&inputSensorParams.TrustedNodesFile, "trusted-nodes", "", "trusted nodes file")
-	f.DurationVar(&inputSensorParams.TTL, "ttl", 14*24*time.Hour, "time to live")
+	f.DurationVar(&deprecatedTTL, "ttl", 14*24*time.Hour, "time to live")
+	flag.MarkDeprecated(SensorCmd, "ttl", "it only applied to the retired Datastore backend")
 	f.StringVar(&inputSensorParams.DiscoveryDNS, "discovery-dns", "", "DNS discovery ENR tree URL")
 	f.StringVar(&inputSensorParams.Database, "database", "none",
 		`which database to persist data to, options are:
-  - datastore (GCP Datastore)
   - clickhouse (ClickHouse, see --clickhouse-dsn)
   - json (output to stdout)
   - none (no persistence)`)

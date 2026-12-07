@@ -10,6 +10,8 @@ import (
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
+
+	"github.com/0xPolygon/polygon-cli/p2p/bortx"
 )
 
 // nodb is a database implementation that does nothing.
@@ -22,7 +24,7 @@ func NoDatabase() Database {
 }
 
 // WriteBlock does nothing.
-func (n *nodb) WriteBlock(ctx context.Context, peer *enode.Node, block *types.Block, td *big.Int, tfs time.Time) {
+func (n *nodb) WriteBlock(ctx context.Context, peer *enode.Node, block *types.Block, txs *bortx.Body, td *big.Int, tfs time.Time) {
 }
 
 // WriteBlockHeaders does nothing.
@@ -37,8 +39,12 @@ func (n *nodb) WriteBlockEvents(ctx context.Context, peer *enode.Node, anns []Bl
 func (n *nodb) WriteBlockHashFirstSeen(ctx context.Context, peer *enode.Node, hash common.Hash, tfsh time.Time) {
 }
 
+// WriteBlockBodyArrival does nothing.
+func (n *nodb) WriteBlockBodyArrival(ctx context.Context, ann BlockAnnouncement, tfs time.Time) {
+}
+
 // WriteBlockBody does nothing.
-func (n *nodb) WriteBlockBody(ctx context.Context, body *eth.BlockBody, ann BlockAnnouncement, tfs time.Time) {
+func (n *nodb) WriteBlockBody(ctx context.Context, body *eth.BlockBody, txs *bortx.Body, ann BlockAnnouncement, tfs time.Time) {
 }
 
 // WriteTransactions does nothing.
@@ -51,6 +57,18 @@ func (n *nodb) WriteTransactionEvents(ctx context.Context, peer *enode.Node, has
 
 // WritePeers does nothing.
 func (n *nodb) WritePeers(ctx context.Context, peers []*p2p.Peer, tls time.Time) {
+}
+
+// WritePeerMessages does nothing.
+func (n *nodb) WritePeerMessages(ctx context.Context, peer *enode.Node, window PeerMessageWindow) {
+}
+
+// WritePeerSession does nothing.
+func (n *nodb) WritePeerSession(ctx context.Context, session PeerSession) {
+}
+
+// WriteSensor does nothing.
+func (n *nodb) WriteSensor(ctx context.Context, sensor SensorInfo) {
 }
 
 // HasBlock always returns true to avoid re-fetching.
@@ -95,6 +113,21 @@ func (n *nodb) ShouldWriteFirstTransactionEvent() bool {
 
 // ShouldWritePeers returns false.
 func (n *nodb) ShouldWritePeers() bool {
+	return false
+}
+
+// ShouldWritePeerMessages returns false.
+func (n *nodb) ShouldWritePeerMessages() bool {
+	return false
+}
+
+// ShouldWritePeerSessions returns false.
+func (n *nodb) ShouldWritePeerSessions() bool {
+	return false
+}
+
+// ShouldWriteSensor returns false.
+func (n *nodb) ShouldWriteSensor() bool {
 	return false
 }
 

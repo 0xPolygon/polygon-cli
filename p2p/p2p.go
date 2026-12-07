@@ -5,8 +5,12 @@ import (
 	"crypto/ecdsa"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -106,41 +110,108 @@ func ParseBootnodes(bootnodes string) ([]*enode.Node, error) {
 }
 
 // ParsePrivateKey loads a private key from a file path or hex string.
-// If file is provided, it attempts to load from the file path first.
-// If the file doesn't exist, it generates a new key and saves it to the file.
+// Both accept the hex-encoded key with surrounding whitespace and an optional
+// 0x prefix.
+// If file is provided, it loads the key from it. Only if the file doesn't exist
+// does it generate a new key and save it there; any other error (unreadable or
+// unparsable file) is returned, so an existing key file is never overwritten.
 // If key is provided instead, it parses the hex-encoded private key string.
 // If neither file nor key is provided, it generates and returns a new private key.
 func ParsePrivateKey(file string, key string) (*ecdsa.PrivateKey, error) {
 	if len(file) > 0 {
-		privateKey, err := crypto.LoadECDSA(file)
-		if err == nil {
-			return privateKey, nil
-		}
-
-		log.Warn().Err(err).Msg("Key file was not found, generating a new key file")
-
-		privateKey, err = crypto.GenerateKey()
-		if err != nil {
-			log.Error().Err(err).Msg("Failed to generate new private key")
-			return nil, err
-		}
-
-		if err := crypto.SaveECDSA(file, privateKey); err != nil {
-			log.Error().Err(err).Msg("Failed to save private key to file")
-			return nil, err
-		}
-
-		return privateKey, nil
+		return loadOrCreateKeyFile(file)
 	}
 
 	if len(key) > 0 {
-		privateKey, err := crypto.HexToECDSA(key)
+		privateKey, err := parseHexKey(key)
 		if err != nil {
-			log.Error().Err(err).Msg("Failed to parse private key")
-			return nil, err
+			return nil, fmt.Errorf("unable to parse private key: %w", err)
 		}
 		return privateKey, nil
 	}
 
 	return crypto.GenerateKey()
+}
+
+// errInvalidHexKey replaces the hex decoder's errors, which quote the offending
+// character and so would put part of a key into logs.
+var errInvalidHexKey = errors.New("not a 32-byte hex key")
+
+func parseHexKey(s string) (*ecdsa.PrivateKey, error) {
+	s = strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		s = s[2:]
+	}
+	key, err := crypto.HexToECDSA(s)
+	if err != nil {
+		return nil, errInvalidHexKey
+	}
+	return key, nil
+}
+
+// maxKeyFileSize bounds how much of a key file is read: a hex key is 64 bytes,
+// so anything much larger is the wrong file, and reading it whole could hang
+// or exhaust memory.
+const maxKeyFileSize = 1024
+
+func loadKeyFile(file string) (*ecdsa.PrivateKey, error) {
+	// Stat first: opening or reading a FIFO or a device can block forever.
+	info, err := os.Stat(file)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New(describeNonRegular(info.Mode()))
+	}
+
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	b, err := io.ReadAll(io.LimitReader(f, maxKeyFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxKeyFileSize {
+		return nil, fmt.Errorf("larger than %d bytes, not a key file", maxKeyFileSize)
+	}
+	return parseHexKey(string(b))
+}
+
+func loadOrCreateKeyFile(file string) (*ecdsa.PrivateKey, error) {
+	privateKey, err := loadKeyFile(file)
+	if err == nil {
+		return privateKey, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("unable to load key file %s: %w", file, err)
+	}
+
+	privateKey, err = crypto.GenerateKey()
+	if err != nil {
+		return nil, fmt.Errorf("unable to generate a key for %s: %w", file, err)
+	}
+	if err = crypto.SaveECDSA(file, privateKey); err != nil {
+		return nil, fmt.Errorf("unable to save key file %s: %w", file, err)
+	}
+
+	log.Warn().Str("file", file).Msg("Key file was not found, generated a new key file")
+	return privateKey, nil
+}
+
+func describeNonRegular(mode fs.FileMode) string {
+	switch {
+	case mode.IsDir():
+		return "is a directory, not a key file"
+	case mode&fs.ModeNamedPipe != 0:
+		return "is a named pipe, not a key file"
+	case mode&fs.ModeSocket != 0:
+		return "is a socket, not a key file"
+	case mode&fs.ModeDevice != 0:
+		return "is a device, not a key file"
+	default:
+		return "is not a regular file"
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -17,10 +18,10 @@ import (
 	ethp2p "github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/rlp"
-	"github.com/ethereum/go-ethereum/trie"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
+	"github.com/0xPolygon/polygon-cli/p2p/bortx"
 	"github.com/0xPolygon/polygon-cli/p2p/database"
 	ds "github.com/0xPolygon/polygon-cli/p2p/datastructures"
 )
@@ -81,8 +82,13 @@ type conn struct {
 	knownTxs    *ds.BloomSet
 	knownBlocks *ds.BoundedSet[common.Hash]
 
-	// messages tracks per-peer message counts for API visibility.
+	// messages counts this peer's messages for the API and, when traffic is
+	// written, for the database's traffic windows.
 	messages *PeerMessages
+
+	// statusDone is set once the status exchange succeeds. Only the protocol
+	// goroutine reads or writes it.
+	statusDone bool
 
 	// Broadcast queues for per-peer rate limiting. These decouple message
 	// reception from broadcasting to prevent flooding peers with immediate
@@ -136,7 +142,17 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 		Version: version,
 		Length:  protocolLengths[version],
 		Run: func(p *ethp2p.Peer, rw ethp2p.MsgReadWriter) error {
+			opts.Conns.running.Add(1)
+			defer opts.Conns.peerFinished()
+
 			peerURL := p.Node().URLv4()
+			connectedAt := time.Now()
+			// Count wire traffic and keep windows only when they will be written.
+			messages := NewPeerMessages()
+			if opts.Database.ShouldWritePeerMessages() {
+				messages = newRecordingPeerMessages(connectedAt)
+			}
+			rw = &connRW{MsgReadWriter: rw, messages: messages}
 			c := &conn{
 				sensorID:                   opts.SensorID,
 				node:                       p.Node(),
@@ -148,7 +164,7 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 				parents:                    ds.NewLRU[common.Hash, struct{}](opts.ParentsCache),
 				peer:                       p,
 				conns:                      opts.Conns,
-				connectedAt:                time.Now(),
+				connectedAt:                connectedAt,
 				peerURL:                    peerURL,
 				shouldBroadcastTx:          opts.ShouldBroadcastTx,
 				shouldBroadcastTxHashes:    opts.ShouldBroadcastTxHashes,
@@ -156,7 +172,7 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 				shouldBroadcastBlockHashes: opts.ShouldBroadcastBlockHashes,
 				knownTxs:                   ds.NewBloomSet(opts.Conns.knownTxsBloom),
 				knownBlocks:                ds.NewBoundedSet[common.Hash](opts.Conns.knownBlocksMax),
-				messages:                   NewPeerMessages(),
+				messages:                   messages,
 				txAnnounce:                 make(chan []common.Hash),
 				blockAnnounce:              make(chan NewBlockHashesPacket, maxQueuedBlockAnns),
 				closeCh:                    make(chan struct{}),
@@ -164,81 +180,94 @@ func NewEthProtocol(version uint, opts EthProtocolOptions) ethp2p.Protocol {
 				latestBlock:                &ds.Locked[latestBlock]{},
 			}
 
-			// Ensure cleanup happens on any exit path (including statusExchange failure)
+			// Ensure cleanup happens on any exit path (including statusExchange
+			// failure), and record the connection's last traffic window and its
+			// session once it has ended.
+			var err error
 			defer func() {
 				close(c.closeCh)
+				c.finish(opts.Context, err)
 				opts.Conns.Remove(c)
 			}()
 
-			// Start broadcast loops for per-peer queued broadcasting
-			if opts.ShouldBroadcastTxHashes {
-				go c.txAnnouncementLoop()
-			}
-			if opts.ShouldBroadcastBlockHashes {
-				go c.blockAnnouncementLoop()
-			}
-
-			if err := c.statusExchange(version, opts); err != nil {
-				return err
-			}
-
-			// Update logger with peer name now that status exchange is complete
-			c.logger = log.With().Str("peer", peerURL).Str("peer_name", c.peer.Fullname()).Logger()
-
-			// Send the connection object to the conns manager for RPC broadcasting
-			opts.Conns.Add(c)
-
-			ctx := opts.Context
-
-			// Handle all the of the messages here.
-			for {
-				msg, err := rw.ReadMsg()
-				if err != nil {
-					return err
-				}
-
-				switch msg.Code {
-				case eth.NewBlockHashesMsg:
-					err = c.handleNewBlockHashes(ctx, msg)
-				case eth.TransactionsMsg:
-					err = c.handleTransactions(ctx, msg)
-				case eth.GetBlockHeadersMsg:
-					err = c.handleGetBlockHeaders(msg)
-				case eth.BlockHeadersMsg:
-					err = c.handleBlockHeaders(ctx, msg)
-				case eth.GetBlockBodiesMsg:
-					err = c.handleGetBlockBodies(msg)
-				case eth.BlockBodiesMsg:
-					err = c.handleBlockBodies(ctx, msg)
-				case eth.NewBlockMsg:
-					err = c.handleNewBlock(ctx, msg)
-				case eth.NewPooledTransactionHashesMsg:
-					err = c.handleNewPooledTransactionHashes(ctx, version, msg)
-				case eth.GetPooledTransactionsMsg:
-					err = c.handleGetPooledTransactions(msg)
-				case eth.PooledTransactionsMsg:
-					err = c.handlePooledTransactions(ctx, msg)
-				case eth.GetReceiptsMsg:
-					err = c.handleGetReceipts(msg)
-				case eth.BlockRangeUpdateMsg:
-					err = c.handleBlockRangeUpdate(msg)
-				default:
-					c.logger.Trace().Interface("msg", msg).Send()
-				}
-
-				// All the handler functions are built in a way where returning an error
-				// should drop the connection. If the connection shouldn't be dropped,
-				// then return nil and log the error instead.
-				if err != nil {
-					c.logger.Error().Err(err).Send()
-					return err
-				}
-
-				if err = msg.Discard(); err != nil {
-					return err
-				}
-			}
+			err = c.serve(version, opts)
+			return err
 		},
+	}
+}
+
+// serve runs the status exchange and then handles the peer's messages until
+// the connection fails or a handler returns an error.
+func (c *conn) serve(version uint, opts EthProtocolOptions) error {
+	// Start broadcast loops for per-peer queued broadcasting
+	if opts.ShouldBroadcastTxHashes {
+		go c.txAnnouncementLoop()
+	}
+	if opts.ShouldBroadcastBlockHashes {
+		go c.blockAnnouncementLoop()
+	}
+
+	if err := c.statusExchange(version, opts); err != nil {
+		return err
+	}
+
+	c.statusDone = true
+
+	// Update logger with peer name now that status exchange is complete
+	c.logger = log.With().Str("peer", c.peerURL).Str("peer_name", c.peer.Fullname()).Logger()
+
+	// Send the connection object to the conns manager for RPC broadcasting
+	opts.Conns.Add(c)
+
+	ctx := opts.Context
+
+	// Handle all the of the messages here.
+	for {
+		msg, err := c.rw.ReadMsg()
+		if err != nil {
+			return err
+		}
+
+		switch msg.Code {
+		case eth.NewBlockHashesMsg:
+			err = c.handleNewBlockHashes(ctx, msg)
+		case eth.TransactionsMsg:
+			err = c.handleTransactions(ctx, msg)
+		case eth.GetBlockHeadersMsg:
+			err = c.handleGetBlockHeaders(msg)
+		case eth.BlockHeadersMsg:
+			err = c.handleBlockHeaders(ctx, msg)
+		case eth.GetBlockBodiesMsg:
+			err = c.handleGetBlockBodies(msg)
+		case eth.BlockBodiesMsg:
+			err = c.handleBlockBodies(ctx, msg)
+		case eth.NewBlockMsg:
+			err = c.handleNewBlock(ctx, msg)
+		case eth.NewPooledTransactionHashesMsg:
+			err = c.handleNewPooledTransactionHashes(ctx, version, msg)
+		case eth.GetPooledTransactionsMsg:
+			err = c.handleGetPooledTransactions(msg)
+		case eth.PooledTransactionsMsg:
+			err = c.handlePooledTransactions(ctx, msg)
+		case eth.GetReceiptsMsg:
+			err = c.handleGetReceipts(msg)
+		case eth.BlockRangeUpdateMsg:
+			err = c.handleBlockRangeUpdate(msg)
+		default:
+			c.logger.Trace().Interface("msg", msg).Send()
+		}
+
+		// All the handler functions are built in a way where returning an error
+		// should drop the connection. If the connection shouldn't be dropped,
+		// then return nil and log the error instead.
+		if err != nil {
+			c.logger.Error().Err(err).Send()
+			return err
+		}
+
+		if err = msg.Discard(); err != nil {
+			return err
+		}
 	}
 }
 
@@ -362,6 +391,7 @@ func (c *conn) readStatus68(packet *StatusPacket68) error {
 	if err := msg.Decode(&status); err != nil {
 		return err
 	}
+	c.countMsgReceived(status.Name(), 1)
 
 	if status.NetworkID != packet.NetworkID {
 		return fmt.Errorf("network ID mismatch: %d (!= %d)", status.NetworkID, packet.NetworkID)
@@ -395,6 +425,7 @@ func (c *conn) readStatus69(packet *BorStatusPacket69) error {
 	if err := msg.Decode(&status); err != nil {
 		return err
 	}
+	c.countMsgReceived(status.Name(), 1)
 
 	if status.NetworkID != packet.NetworkID {
 		return fmt.Errorf("network ID mismatch: %d (!= %d)", status.NetworkID, packet.NetworkID)
@@ -921,16 +952,54 @@ func (c *conn) countTxDecodeError() {
 // a separate round trip and may not be held yet -- so a peer can still substitute a
 // well-formed body for a hash it does not belong to. Failing closed on undecodable
 // input is the part that can be done here.
-func (c *conn) decodeTxsStrict(rawTxs []rlp.RawValue) ([]*types.Transaction, error) {
-	txs := make([]*types.Transaction, 0, len(rawTxs))
-	for i, raw := range rawTxs {
-		tx := c.decodeTx(raw)
-		if tx == nil {
-			return nil, fmt.Errorf("transaction %d of %d failed to decode", i, len(rawTxs))
+//
+// Bor state-sync transactions (type 0x7f) are part of the body and of txRoot but
+// cannot be decoded into a go-ethereum transaction, so they are validated and
+// hashed from their encoding instead (see bortx) rather than rejecting the block.
+func (c *conn) decodeTxsStrict(rawTxs []rlp.RawValue) (*bortx.Body, error) {
+	body, err := bortx.Decode(rawTxs)
+	if err != nil {
+		c.countTxDecodeError()
+		var decodeErr *bortx.DecodeError
+		if errors.As(err, &decodeErr) {
+			c.logger.Warn().
+				Err(decodeErr.Err).
+				Int("type", decodeErr.Type).
+				Int("size", decodeErr.Size).
+				Str("hash", decodeErr.Hash.Hex()).
+				Msg("Failed to decode transaction")
 		}
-		txs = append(txs, tx)
+		return nil, err
 	}
-	return txs, nil
+	return body, nil
+}
+
+// newRawBlockBody builds an eth.BlockBody from a decoded body. Its transactions
+// come from the body's encoding rather than from go-ethereum transactions, which
+// cannot hold Bor state-sync transactions; a body served or stored without them
+// is not the body its block hash commits to.
+func newRawBlockBody(txs *bortx.Body, uncles []*types.Header, withdrawals []*types.Withdrawal) (*eth.BlockBody, error) {
+	txList, err := txs.RawList()
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode transactions: %w", err)
+	}
+	uncleList, err := rlp.EncodeToRawList(uncles)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode uncles: %w", err)
+	}
+	var withdrawalList *rlp.RawList[*types.Withdrawal]
+	if withdrawals != nil {
+		wl, err := rlp.EncodeToRawList(withdrawals)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode withdrawals: %w", err)
+		}
+		withdrawalList = &wl
+	}
+	return &eth.BlockBody{
+		Transactions: txList,
+		Uncles:       uncleList,
+		Withdrawals:  withdrawalList,
+	}, nil
 }
 
 // decodeTxs decodes a list of transactions, returning only successfully decoded ones.
@@ -979,31 +1048,6 @@ func (c *conn) processTransactions(ctx context.Context, txs []*types.Transaction
 	// Broadcast transactions or hashes to other peers asynchronously
 	go c.conns.BroadcastTxs(types.Transactions(broadcastTxs))
 	go c.conns.BroadcastTxHashes(broadcastHashes)
-}
-
-// encodeBlockBody converts a block to an eth.BlockBody with RLP-encoded fields.
-func encodeBlockBody(block *types.Block) (*eth.BlockBody, error) {
-	txList, err := rlp.EncodeToRawList([]*types.Transaction(block.Transactions()))
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode transactions: %w", err)
-	}
-	uncleList, err := rlp.EncodeToRawList(block.Uncles())
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode uncles: %w", err)
-	}
-	var withdrawalList *rlp.RawList[*types.Withdrawal]
-	if withdrawals := block.Withdrawals(); withdrawals != nil {
-		wl, err := rlp.EncodeToRawList([]*types.Withdrawal(withdrawals))
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode withdrawals: %w", err)
-		}
-		withdrawalList = &wl
-	}
-	return &eth.BlockBody{
-		Transactions: txList,
-		Uncles:       uncleList,
-		Withdrawals:  withdrawalList,
-	}, nil
 }
 
 func (c *conn) handleTransactions(ctx context.Context, msg ethp2p.Msg) error {
@@ -1069,6 +1113,12 @@ func (c *conn) handleBlockHeaders(ctx context.Context, msg ethp2p.Msg) error {
 
 	c.countMsgReceived((*eth.BlockHeadersRequest)(nil).Name(), float64(len(headers)))
 
+	// Write any body that arrived before its header, now that it can be checked.
+	// This runs first so a failed parent fetch below cannot leave it held.
+	for _, header := range headers {
+		c.releasePendingBody(ctx, header)
+	}
+
 	for _, header := range headers {
 		if err := c.getParentBlock(ctx, header); err != nil {
 			return err
@@ -1112,6 +1162,13 @@ func (c *conn) cacheAndAnnounceHeader(header *types.Header, isParent, announce b
 
 	if c.conns.ShouldCachePayload(known) {
 		c.conns.Blocks().Update(header.Hash(), func(cache BlockCache) BlockCache {
+			// A body cached before this header was not checked against it; drop it
+			// if it does not match, so it is never served or completed as the head.
+			if want := headerBodyRoot(header); cache.Body != nil && cache.BodyRoot != want {
+				c.logBodyRootMismatch(header.Hash(), want, cache.BodyRoot)
+				cache.Body = nil
+				cache.BodyRoot = common.Hash{}
+			}
 			cache.Header = header
 			return cache
 		})
@@ -1202,18 +1259,60 @@ func (c *conn) handleBlockBodies(ctx context.Context, msg ethp2p.Msg) error {
 	hash := ann.Hash
 	c.requests.Remove(packet.RequestId)
 
-	// Check if we already have the body in the cache
-	if cache, ok := c.conns.Blocks().Peek(hash); ok && cache.Body != nil {
+	// Skip a body the cache already holds checked against its header. A body
+	// cached before its header arrived is unchecked and may be wrong, so this one
+	// still goes through the gate below.
+	cached, inCache := c.conns.Blocks().Peek(hash)
+	if inCache && cached.Body != nil && cached.Header != nil {
 		return nil
 	}
 
-	body, err := c.buildBlockBody(packet.BlockBodiesRLPResponse[0])
+	body, txs, err := c.buildBlockBody(packet.BlockBodiesRLPResponse[0])
 	if err != nil {
 		c.logger.Warn().Err(err).Msg("Failed to build block body")
 		return nil
 	}
 
-	c.db.WriteBlockBody(ctx, body, ann, tfs)
+	c.db.WriteBlockBodyArrival(ctx, ann, tfs)
+
+	// The body is written to the database only once it has been checked against
+	// its header, as a NewBlock is. If the header has not arrived yet the
+	// body is held, and written (or dropped) when it does: written unchecked, a
+	// body for the right hash with a transaction added or removed would land in
+	// block_bodies and block_txs under the real block hash, where it can win the
+	// merge against honest sensors' rows. The serving cache is checked again
+	// below, in the same update that attaches the body, and when the header is
+	// cached (cacheAndAnnounceHeader).
+	root, err := rawBodyRoot(body, txs)
+	if err != nil {
+		c.logger.Warn().Err(err).Str("hash", hash.Hex()).Msg("Dropping block body that cannot be checked against its header")
+		return nil
+	}
+	// A matching body held from another peer is written here; this one is then
+	// the same body, so it is not written again below.
+	released := false
+	if inCache && cached.Header != nil {
+		if pending, ok := c.takePendingBody(cached.Header); ok {
+			c.db.WriteBlockBody(ctx, pending.body, pending.txs, pending.ann, pending.tfs)
+			released = true
+		}
+	}
+	// A body is only held for the database, so there is nothing to hold when
+	// neither its facts nor its transactions are written.
+	writesBody := c.db.ShouldWriteBlocks() || c.db.ShouldWriteTransactions()
+	want, known := common.Hash{}, false
+	if writesBody {
+		want, known = c.conns.bodies.bodyArrived(hash, pendingBody{body: body, txs: txs, ann: ann, tfs: tfs, root: root})
+	}
+	if known {
+		if root != want {
+			c.logBodyRootMismatch(hash, want, root)
+			return nil
+		}
+		if !released {
+			c.db.WriteBlockBody(ctx, body, txs, ann, tfs)
+		}
+	}
 
 	// When cache-only-validated is enabled, only retain the body if the block
 	// already has a cache entry (the announcement marker, or a cached header).
@@ -1232,69 +1331,107 @@ func (c *conn) handleBlockBodies(ctx context.Context, msg ethp2p.Msg) error {
 	var header *types.Header
 	if retainBody {
 		c.conns.Blocks().Update(hash, func(cache BlockCache) BlockCache {
+			if cache.Header != nil && headerBodyRoot(cache.Header) != root {
+				c.logBodyRootMismatch(hash, headerBodyRoot(cache.Header), root)
+				return cache
+			}
 			cache.Body = body
+			cache.BodyRoot = root
 			header = cache.Header
 			return cache
 		})
 	}
 
 	if header != nil {
-		// Decode RawLists back to slices for creating types.Block
-		blockTxs, _ := body.Transactions.Items()
 		blockUncles, _ := body.Uncles.Items()
 		var blockWithdrawals []*types.Withdrawal
 		if body.Withdrawals != nil {
 			blockWithdrawals, _ = body.Withdrawals.Items()
 		}
-		block := types.NewBlockWithHeader(header).WithBody(types.Body{
-			Transactions: blockTxs,
-			Uncles:       blockUncles,
-			Withdrawals:  blockWithdrawals,
-		})
 		c.conns.UpdateHeadBlock(NewBlockPacket{
-			Block: block,
+			Block: assembleBlock(header, txs, blockUncles, blockWithdrawals),
 			TD:    c.conns.HeadBlock().TD,
+			Txs:   txs,
 		})
 	}
 
 	return nil
 }
 
+// assembleBlock builds the types.Block for a header and decoded body. Bor
+// state-sync transactions cannot be held by a types.Block and are left out;
+// whatever needs the whole body is given txs or the raw body instead.
+func assembleBlock(header *types.Header, txs *bortx.Body, uncles []*types.Header, withdrawals []*types.Withdrawal) *types.Block {
+	return types.NewBlockWithHeader(header).WithBody(types.Body{
+		Transactions: txs.Txs,
+		Uncles:       uncles,
+		Withdrawals:  withdrawals,
+	})
+}
+
+// blockFromRaw builds the types.Block for a decoded NewBlock, after checking its
+// transactions, uncles and withdrawals against the header, which the block hash
+// commits to.
+func blockFromRaw(raw rawBlock, txs *bortx.Body) (*types.Block, error) {
+	txRoot := txs.Root()
+	if txRoot != raw.Header.TxHash {
+		return nil, fmt.Errorf("transaction root %s does not match header %s", txRoot.Hex(), raw.Header.TxHash.Hex())
+	}
+	if decodedBodyRoot(txRoot, raw.Uncles, raw.Withdrawals) != headerBodyRoot(raw.Header) {
+		return nil, errors.New("uncles or withdrawals do not match header")
+	}
+	return assembleBlock(raw.Header, txs, raw.Uncles, raw.Withdrawals), nil
+}
+
+// releasePendingBody records a header's bodyRoot and writes the body that arrived
+// before it, if there is one and it matches. A body that does not match is
+// dropped unwritten.
+func (c *conn) releasePendingBody(ctx context.Context, header *types.Header) {
+	if pending, ok := c.takePendingBody(header); ok {
+		c.db.WriteBlockBody(ctx, pending.body, pending.txs, pending.ann, pending.tfs)
+	}
+}
+
+// takePendingBody records a header's bodyRoot and returns the held body that
+// matches it, if any, leaving the write to the caller. Held bodies that do not
+// match are dropped.
+func (c *conn) takePendingBody(header *types.Header) (pendingBody, bool) {
+	hash := header.Hash()
+	want := headerBodyRoot(header)
+	pending, ok, dropped := c.conns.bodies.headerSeen(hash, want)
+	for _, root := range dropped {
+		c.logBodyRootMismatch(hash, want, root)
+	}
+	return pending, ok
+}
+
+// logBodyRootMismatch logs a block body dropped for not matching its header.
+func (c *conn) logBodyRootMismatch(hash, want, got common.Hash) {
+	c.logger.Warn().
+		Str("hash", hash.Hex()).
+		Str("want_body_root", want.Hex()).
+		Str("got_body_root", got.Hex()).
+		Msg("Dropping block body that does not match its header")
+}
+
 // buildBlockBody decodes a raw RLP block body and re-encodes it into an
-// eth.BlockBody of raw lists.
-func (c *conn) buildBlockBody(raw []byte) (*eth.BlockBody, error) {
+// eth.BlockBody of raw lists. It also returns the decoded transactions, so
+// callers do not decode the body again.
+func (c *conn) buildBlockBody(raw []byte) (*eth.BlockBody, *bortx.Body, error) {
 	var decoded rawBlockBody
 	if err := rlp.DecodeBytes(raw, &decoded); err != nil {
-		return nil, fmt.Errorf("failed to decode block body: %w", err)
+		return nil, nil, fmt.Errorf("failed to decode block body: %w", err)
 	}
 
 	txs, err := c.decodeTxsStrict(decoded.Transactions)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode block body transactions: %w", err)
+		return nil, nil, fmt.Errorf("failed to decode block body transactions: %w", err)
 	}
-	txList, err := rlp.EncodeToRawList(txs)
+	body, err := newRawBlockBody(txs, decoded.Uncles, decoded.Withdrawals)
 	if err != nil {
-		return nil, fmt.Errorf("failed to encode transactions: %w", err)
+		return nil, nil, err
 	}
-	uncleList, err := rlp.EncodeToRawList(decoded.Uncles)
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode uncles: %w", err)
-	}
-
-	var withdrawalList *rlp.RawList[*types.Withdrawal]
-	if decoded.Withdrawals != nil {
-		wl, err := rlp.EncodeToRawList(decoded.Withdrawals)
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode withdrawals: %w", err)
-		}
-		withdrawalList = &wl
-	}
-
-	return &eth.BlockBody{
-		Transactions: txList,
-		Uncles:       uncleList,
-		Withdrawals:  withdrawalList,
-	}, nil
+	return body, txs, nil
 }
 
 func (c *conn) handleNewBlock(ctx context.Context, msg ethp2p.Msg) error {
@@ -1319,29 +1456,50 @@ func (c *conn) handleNewBlock(ctx context.Context, msg ethp2p.Msg) error {
 	// had every later tx_index shifted down -- keyed by a real block hash whose real
 	// contents differed. Both are ReplacingMergeTree, so that row could beat an
 	// honest sensor's and persist.
+	//
+	// The root is derived from the transactions as received, so Bor state-sync
+	// transactions count towards it. The types.Block holds only the transactions
+	// go-ethereum can decode; everything that must see the whole body (the
+	// serving cache, the database) is given the raw body instead.
+	//
+	// The header is genuine even when the body is not -- its hash is the block
+	// hash -- so a dropped NewBlock still releases any body held for the block.
 	txs, err := c.decodeTxsStrict(raw.Block.Txs)
 	if err != nil {
 		c.logger.Warn().Err(err).Msg("Dropping new block with undecodable transactions")
+		c.releasePendingBody(ctx, raw.Block.Header)
 		return nil
 	}
-	block := types.NewBlockWithHeader(raw.Block.Header).WithBody(types.Body{
-		Transactions: txs,
-		Uncles:       raw.Block.Uncles,
-		Withdrawals:  raw.Block.Withdrawals,
-	})
-	if root := types.DeriveSha(types.Transactions(txs), trie.NewStackTrie(nil)); root != raw.Block.Header.TxHash {
+	block, err := blockFromRaw(raw.Block, txs)
+	if err != nil {
 		c.logger.Warn().
-			Str("hash", block.Hash().Hex()).
-			Str("want_tx_root", raw.Block.Header.TxHash.Hex()).
-			Str("got_tx_root", root.Hex()).
-			Int("txs", len(txs)).
+			Err(err).
+			Str("hash", raw.Block.Header.Hash().Hex()).
+			Int("txs", len(txs.Hashes)).
 			Msg("Dropping new block whose body does not match its header")
+		c.releasePendingBody(ctx, raw.Block.Header)
 		return nil
 	}
-	packet := &NewBlockPacket{Block: block, TD: raw.TD}
+	// The raw body is only needed to cache or rebroadcast the block, so it is
+	// built at most once, and only if one of those happens.
+	body := sync.OnceValues(func() (*eth.BlockBody, error) {
+		return newRawBlockBody(txs, raw.Block.Uncles, raw.Block.Withdrawals)
+	})
+	packet := &NewBlockPacket{Block: block, TD: raw.TD, Txs: txs}
 
 	tfs := time.Now()
 	hash := packet.Block.Hash()
+
+	// Take any body for this block that arrived before its header. The NewBlock's
+	// own body is written below, so the held one is only written if this handler
+	// returns before that.
+	pending, hasPending := c.takePendingBody(packet.Block.Header())
+	written := false
+	defer func() {
+		if hasPending && !written {
+			c.db.WriteBlockBody(ctx, pending.body, pending.txs, pending.ann, pending.tfs)
+		}
+	}()
 
 	c.countMsgReceived(packet.Name(), 1)
 
@@ -1375,16 +1533,19 @@ func (c *conn) handleNewBlock(ctx context.Context, msg ethp2p.Msg) error {
 	// retained in the serving cache nor rebroadcast.
 	signer, known, rerr := c.conns.RecoverSigner(packet.Block.Header())
 
-	cached, err := c.cacheFullBlock(ctx, packet, hash, known, tfs)
+	cached, err := c.cacheFullBlock(ctx, packet, body, hash, known, tfs)
 	if err != nil {
 		return err
 	}
 	if cached {
-		// Already fully cached by a concurrent peer; nothing more to do.
+		// Already fully cached by a concurrent peer, whose handler writes the
+		// block; nothing more to do.
+		written = true
 		return nil
 	}
 
-	c.db.WriteBlock(ctx, c.node, packet.Block, packet.TD, tfs)
+	c.db.WriteBlock(ctx, c.node, packet.Block, txs, packet.TD, tfs)
+	written = true
 
 	// Only rebroadcast blocks signed by a known validator. Persistence above is
 	// unconditional; signer validation gates rebroadcast (and caching) only.
@@ -1396,15 +1557,25 @@ func (c *conn) handleNewBlock(ctx context.Context, msg ethp2p.Msg) error {
 			Str("peer_id", c.node.ID().String()).
 			Uint("eth_version", c.version).
 			Str("td", packet.TD.String()).
-			Int("tx_count", len(packet.Block.Transactions())).
+			Int("tx_count", len(txs.Hashes)).
 			Time("peer_connected_at", c.connectedAt).
 			AnErr("recover_err", rerr).
 			Msg("Skipping full block rebroadcast, signer not in validator set")
 		return nil
 	}
 
-	// Broadcast block or block hash to other peers asynchronously
-	go c.conns.BroadcastBlock(packet.Block, packet.TD)
+	// Broadcast block or block hash to other peers asynchronously. The full block
+	// is sent from the raw body, so Bor state-sync transactions go out intact.
+	if c.conns.shouldBroadcastBlocks {
+		go func() {
+			blockBody, encodeErr := body()
+			if encodeErr != nil {
+				c.logger.Warn().Err(encodeErr).Str("hash", hash.Hex()).Msg("Failed to encode block body for broadcast")
+				return
+			}
+			c.conns.BroadcastBlock(packet.Block, blockBody, packet.TD)
+		}()
+	}
 	go c.conns.BroadcastBlockHashes(
 		[]common.Hash{hash},
 		[]uint64{packet.Block.Number().Uint64()},
@@ -1418,12 +1589,11 @@ func (c *conn) handleNewBlock(ctx context.Context, msg ethp2p.Msg) error {
 // block was already fully cached (by a concurrent peer), so the caller can stop
 // early. Unknown-signer blocks are skipped here and recorded to the database by
 // the caller instead.
-func (c *conn) cacheFullBlock(ctx context.Context, packet *NewBlockPacket, hash common.Hash, known bool, tfs time.Time) (cached bool, err error) {
+func (c *conn) cacheFullBlock(ctx context.Context, packet *NewBlockPacket, body func() (*eth.BlockBody, error), hash common.Hash, known bool, tfs time.Time) (cached bool, err error) {
 	if !c.conns.ShouldCachePayload(known) {
 		return false, nil
 	}
-
-	blockBody, err := encodeBlockBody(packet.Block)
+	blockBody, err := body()
 	if err != nil {
 		return false, fmt.Errorf("failed to encode block body: %w", err)
 	}
@@ -1436,9 +1606,10 @@ func (c *conn) cacheFullBlock(ctx context.Context, packet *NewBlockPacket, hash 
 			return cache
 		}
 		return BlockCache{
-			Header: packet.Block.Header(),
-			Body:   blockBody,
-			TD:     packet.TD,
+			Header:   packet.Block.Header(),
+			Body:     blockBody,
+			TD:       packet.TD,
+			BodyRoot: headerBodyRoot(packet.Block.Header()),
 		}
 	})
 	if cached {
@@ -1474,6 +1645,12 @@ func (c *conn) handleGetPooledTransactions(msg ethp2p.Msg) error {
 	c.countMsgSent(response.Name(), float64(len(txs)))
 	return ethp2p.Send(c.rw, eth.PooledTransactionsMsg, response)
 }
+
+// maxPooledTxsPerRequest is the largest GetPooledTransactions request Bor
+// serves. Bor (maxPooledTxsServe in eth/protocols/eth/handler.go, since
+// 0xPolygon/bor#2418) disconnects a peer that sends a larger one, and
+// go-ethereum's own tx fetcher never asks for more than 256 hashes at a time.
+const maxPooledTxsPerRequest = 256
 
 func (c *conn) handleNewPooledTransactionHashes(ctx context.Context, version uint, msg ethp2p.Msg) error {
 	var hashes []common.Hash
@@ -1529,9 +1706,19 @@ func (c *conn) handleNewPooledTransactionHashes(ctx context.Context, version uin
 		return nil
 	}
 
-	request := &eth.GetPooledTransactionsPacket{GetPooledTransactionsRequest: unknown}
-	c.countMsgSent(request.Name(), float64(len(unknown)))
-	return ethp2p.Send(c.rw, eth.GetPooledTransactionsMsg, request)
+	// Bor disconnects a peer whose GetPooledTransactions request holds more
+	// than maxPooledTxsPerRequest hashes, and its peers announce up to 16384
+	// hashes at once, so split the request.
+	for len(unknown) > 0 {
+		n := min(len(unknown), maxPooledTxsPerRequest)
+		request := &eth.GetPooledTransactionsPacket{GetPooledTransactionsRequest: unknown[:n]}
+		c.countMsgSent(request.Name(), float64(n))
+		if err := ethp2p.Send(c.rw, eth.GetPooledTransactionsMsg, request); err != nil {
+			return err
+		}
+		unknown = unknown[n:]
+	}
+	return nil
 }
 
 func (c *conn) handlePooledTransactions(ctx context.Context, msg ethp2p.Msg) error {

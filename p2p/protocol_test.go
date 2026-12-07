@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -84,7 +85,7 @@ func newTestConn(rw ethp2p.MsgReadWriter, conns *Conns) *conn {
 		requests:    ds.NewLRU[uint64, database.BlockAnnouncement](ds.LRUOptions{MaxSize: 1024}),
 		parents:     ds.NewLRU[common.Hash, struct{}](ds.LRUOptions{MaxSize: 1024}),
 		conns:       conns,
-		messages:    NewPeerMessages(),
+		messages:    newRecordingPeerMessages(time.Now()),
 		latestBlock: &ds.Locked[latestBlock]{},
 		version:     68,
 	}
@@ -237,7 +238,7 @@ func TestHandleGetBlockBodiesServesOnlyComplete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode raw body: %v", err)
 	}
-	body, err := c.buildBlockBody(emptyRawBody)
+	body, _, err := c.buildBlockBody(emptyRawBody)
 	if err != nil {
 		t.Fatalf("build body: %v", err)
 	}

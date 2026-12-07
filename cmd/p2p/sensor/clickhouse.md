@@ -9,8 +9,6 @@ The DDL itself is not in this repo — it lives in
 (canonical) and is mirrored into `polygon-infrastructure`, which applies it to the
 ClickHouse VM.
 
-See also: [Datastore data model](/cmd/p2p/sensor/datastore.md).
-
 Block numbers collide across networks, so **each network gets its own database**
 (`mainnet`, `amoy`) and there is no chain column. The DSN selects it:
 `--clickhouse-dsn clickhouse://user:pass@host:9000/mainnet`.
@@ -120,6 +118,41 @@ erDiagram
         DateTime64 seen_at PK
     }
 
+    peer_messages {
+        LowCardinality sensor_id PK
+        String node_id PK
+        DateTime64 window_start PK
+        DateTime64 window_end
+        LowCardinality direction PK "received sent"
+        LowCardinality msg PK "eth message name"
+        UInt64 messages "items, e.g. hashes"
+        UInt64 packets "wire messages"
+        UInt64 bytes "payload bytes"
+    }
+
+    peer_sessions {
+        LowCardinality sensor_id PK
+        String node_id PK
+        String name "client version"
+        String url "enode URL"
+        Bool inbound
+        UInt8 eth_version
+        DateTime64 connected_at PK
+        DateTime64 disconnected_at
+        LowCardinality initiator "sensor peer network"
+        String reason
+    }
+
+    sensors {
+        LowCardinality sensor_id PK
+        String node_id PK "the sensor's own"
+        String url "its enode URL"
+        LowCardinality version "polycli version"
+        UInt64 network_id
+        DateTime64 started_at
+        DateTime64 seen_at "version column"
+    }
+
     blocks         ||--o| block_bodies : "hash (when a body is seen)"
     blocks         ||--o{ block_txs : "block_hash"
     block_txs      }o--|| transactions : "tx_hash"
@@ -127,6 +160,8 @@ erDiagram
     transactions   ||--o{ tx_events : "hash"
     peers ||--o{ block_events : "node_id"
     peers ||--o{ tx_events : "node_id"
+    peer_sessions ||--o{ peer_messages : "node_id + time"
+    sensors ||--o{ peers : "node_id (sensors peering with each other)"
 ```
 
 `blocks.parent_hash` points at another `blocks.hash`, forming the chain that reorg
@@ -134,28 +169,31 @@ and fork analysis walks. It is annotated on the column rather than drawn as a
 relationship, because a self-reference renders as an easily-missed loop (or nothing
 at all) depending on the mermaid version.
 
-| Table                    | Engine                                 | Sort key                                         | Retention |
-| ------------------------ | -------------------------------------- | ------------------------------------------------ | --------- |
-| `blocks`                 | `ReplacingMergeTree` (no version)      | `(number, hash)`                                 | forever   |
-| `block_bodies`           | `ReplacingMergeTree`                   | `(hash)`                                         | forever   |
-| `block_txs`              | `ReplacingMergeTree(seen_date)`        | `(block_hash, tx_index)`                         | forever   |
-| `transactions`           | `ReplacingMergeTree(seen_date)`        | `(hash)`                                         | 14d       |
-| `block_events`           | `MergeTree`                            | `(block_number, block_hash, sensor_id, seen_at)` | 14d       |
-| `tx_events`              | `MergeTree`                            | `(tx_hash, seen_at)`                             | 14d       |
-| `peers`                  | `MergeTree`                            | `(sensor_id, node_id, seen_at)`                  | 14d       |
-| `block_total_difficulty` | `ReplacingMergeTree(total_difficulty)` | `(hash)`                                         | forever   |
-| `block_events_first`     | `AggregatingMergeTree`                 | `(block_number, block_hash, sensor_id, source)`  | 14d       |
-| `tx_events_first`        | `AggregatingMergeTree`                 | `(tx_hash)`                                      | 14d       |
-| `block_forks`            | `AggregatingMergeTree`                 | `(number)`                                       | forever   |
-| `peers_current`          | `ReplacingMergeTree(last_seen)`        | `(sensor_id, node_id)`                           | 14d       |
-| `reorg_detections`       | `MergeTree`                            | `(start_block, depth, detected_at)`              | forever   |
-| `block_latency_metrics`  | `MergeTree`                            | `(scope, hours_analyzed, timestamp)`             | forever   |
+| Table                    | Engine                                 | Sort key                                             | Retention |
+| ------------------------ | -------------------------------------- | ---------------------------------------------------- | --------- |
+| `blocks`                 | `ReplacingMergeTree` (no version)      | `(number, hash)`                                     | forever   |
+| `block_bodies`           | `ReplacingMergeTree`                   | `(hash)`                                             | forever   |
+| `block_txs`              | `ReplacingMergeTree(seen_date)`        | `(block_hash, tx_index)`                             | forever   |
+| `transactions`           | `ReplacingMergeTree(seen_date)`        | `(hash)`                                             | 14d       |
+| `block_events`           | `MergeTree`                            | `(block_number, block_hash, sensor_id, seen_at)`     | 14d       |
+| `tx_events`              | `MergeTree`                            | `(tx_hash, seen_at)`                                 | 14d       |
+| `peers`                  | `MergeTree`                            | `(sensor_id, node_id, seen_at)`                      | 14d       |
+| `peer_messages`          | `MergeTree`                            | `(sensor_id, node_id, window_start, direction, msg)` | 14d       |
+| `peer_sessions`          | `MergeTree`                            | `(sensor_id, node_id, connected_at)`                 | 14d       |
+| `sensors`                | `ReplacingMergeTree(seen_at)`          | `(sensor_id, node_id)`                               | forever   |
+| `block_total_difficulty` | `ReplacingMergeTree(total_difficulty)` | `(hash)`                                             | forever   |
+| `block_events_first`     | `AggregatingMergeTree`                 | `(block_number, block_hash, sensor_id, source)`      | 14d       |
+| `tx_events_first`        | `AggregatingMergeTree`                 | `(tx_hash)`                                          | 14d       |
+| `block_forks`            | `AggregatingMergeTree`                 | `(number)`                                           | forever   |
+| `peers_current`          | `ReplacingMergeTree(last_seen)`        | `(sensor_id, node_id)`                               | 14d       |
+| `reorg_detections`       | `MergeTree`                            | `(start_block, depth, detected_at)`                  | forever   |
+| `block_latency_metrics`  | `MergeTree`                            | `(scope, hours_analyzed, timestamp)`                 | forever   |
 
 **Retention is 14 days or forever, never anything in between.** Observations and
-anything derived from them expire at 14 days; the content-addressed facts and the
-analysis-job tables are kept. So the growth question is only about the `forever`
-group — `block_txs` dominates it at roughly 47 GiB/year on mainnet (36.9 B/row on
-disk after merge, ~91 transactions per block).
+anything derived from them expire at 14 days; the content-addressed facts, the
+analysis-job tables and `sensors` are kept. So the growth question is only about
+the `forever` group — `block_txs` dominates it at roughly 47 GiB/year on mainnet
+(36.9 B/row on disk after merge, ~91 transactions per block).
 
 Things the diagram cannot carry:
 
@@ -329,12 +367,14 @@ Three traps in the derived layer:
 
 This backend is **pure append**. No `Write*` method reads a row back in order to
 modify it; the only read on the path is `HasBlock`, used to decide whether to
-backfill a missing parent.
+backfill a missing parent. It checks the hashes of recently enqueued block rows
+before querying, so a parent still waiting in its batch is not fetched again.
 
-Every write enqueues onto a per-table `rowBatcher` that flushes on a 1s tick or a
-size threshold, retrying a failed batch up to 3 times. `add` is **non-blocking with
-drop-on-full**, so a slow or unreachable database can never stall the sensor's hot
-path — it drops rows and logs the count instead.
+Every write enqueues onto a per-table `rowBatcher` that flushes every
+`--clickhouse-flush-interval` (default 5s) or at a size threshold, trying each
+batch up to 3 times in total. `add` is **non-blocking with drop-on-full**, so a
+slow or unreachable database can never stall the sensor's hot path — it drops rows
+and logs the count instead.
 
 ```mermaid
 flowchart LR
@@ -367,7 +407,10 @@ flowchart LR
         NO-OP"]
         A2[WriteBlock]
         A3[WriteBlockHeaders]
-        A4[WriteBlockBody]
+        A4a["WriteBlockBodyArrival
+        on arrival"]
+        A4["WriteBlockBody
+        once checked against the header"]
         A5[WriteTransactions]
         A6[WriteTransactionEvents]
         A7[WritePeers]
@@ -397,6 +440,8 @@ flowchart LR
     H2 --> A2
     H3 --> A3
     H3 --> H7
+    H3 -. "body that arrived first" .-> A4
+    H4 --> A4a
     H4 --> A4
     H5 --> A5
     H6 --> A6
@@ -431,20 +476,36 @@ flowchart LR
 | ------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `WriteBlock`              | `blocks`, `block_bodies`, `block_total_difficulty`, `block_txs`, `block_events`, `transactions` | The only path with the whole block                    |
 | `WriteBlockHeaders`       | `blocks`, `block_events`                                                                        | `isParent` picks `header_backfill`; gated separately  |
-| `WriteBlockBody`          | `block_bodies`, `block_txs`, `transactions`, `block_events`                                     | Event `source = 'body'`                               |
+| `WriteBlockBodyArrival`   | `block_events`                                                                                  | Event `source = 'body'`, written on arrival           |
+| `WriteBlockBody`          | `block_bodies`, `block_txs`, `transactions`                                                     | Only once checked against the header, see below       |
 | `WriteBlockEvents`        | `block_events`                                                                                  | Takes `[]BlockAnnouncement`, so heights reach the row |
 | `WriteBlockHashFirstSeen` | nothing                                                                                         | Derived instead, see below                            |
 | `WriteTransactions`       | `transactions`, `tx_events`                                                                     | Event under either tx-event flag                      |
 | `WriteTransactionEvents`  | `tx_events`                                                                                     |                                                       |
 | `WritePeers`              | `peers`                                                                                         | Own ticker, not the 2s metrics tick                   |
+| `WritePeerMessages`       | `peer_messages`                                                                                 | `--peer-messages-interval` and on disconnect          |
+| `WritePeerSession`        | `peer_sessions`                                                                                 | On the p2p server's drop event                        |
+| `WriteSensor`             | `sensors`                                                                                       | At startup, every peer snapshot and on shutdown       |
 | `HasBlock`                | —                                                                                               | Reads `blocks` by hash, once per new header           |
+
+**A body is written only once it has been checked against its header.** The
+header commits to the body's transactions, uncles and withdrawals through
+`txRoot`, `uncleHash` and `withdrawalsRoot`. If the header is
+already known when a `BlockBodies` response arrives, the body is checked and
+written straight away. If not, it is held (`p2p/bodygate.go`) and written when
+the header arrives, with the time the body arrived, or dropped if it does not
+match. Written unchecked, a body for the right hash with a transaction added or
+removed would put a wrong `tx_count` and shifted `block_txs` indexes under the
+real block hash, and `block_bodies` and `block_txs` keep whichever duplicate the
+merge picks. The arrival event is written straight away either way, since it is
+an observation of the sensor, not a fact about the block.
 
 ### Five things worth reading off this
 
 **`WriteBlockHashFirstSeen` is a no-op.** Earliest first-seen is derived from the
 event stream by the `block_events_first` materialized view, so there is nothing to
-stamp on the block. The interface method stays because the Datastore backend does
-need it.
+stamp on the block. The interface method stays because the JSON backend writes a
+first-seen record from it.
 
 Because that rollup is keyed by `source`, it replaces both Datastore column pairs at
 once — `TimeFirstSeenHash`/`SensorFirstSeenHash` is `source = 'hash_announce'` and
@@ -492,15 +553,155 @@ and since `p2p.NewBlockHashesPacket` is defined as a slice of exactly that type,
 decoded packet is handed to the backend with no copy or conversion.
 
 **Peer identity is the devp2p node id**, not the enode URL, on both event
-streams — so events join to `peers` / `peers_current`. The Datastore
-backend uses `peer.URLv4()` here, which is why peers and events cannot be joined on
-that backend.
+streams — so events join to `peers` / `peers_current`. The retired Datastore
+backend used `peer.URLv4()` here, which is why peers and events could not be joined
+on that backend.
+
+### Peer traffic and sessions
+
+`peer_messages` records what each peer sends and is sent, not just which blocks
+and transactions it announced. Each connection counts, per message name and
+direction:
+
+- `messages`: items, as the handlers count them (hashes in an announcement,
+  headers in a response, transactions in a batch).
+- `packets` and `bytes`: wire messages and their payload sizes, counted where
+  messages are read and written, so the status handshake and message codes the
+  sensor has no handler for (`Unknown(0x0b)`) are counted too.
+
+Counting is lock-free (atomic counters per direction and message code), so a
+message counted while a window is being written can have its packet and its
+bytes land in adjacent windows; nothing is lost or counted twice.
+
+Every `--peer-messages-interval` (1m) the sensor writes each connected peer's
+counts since its previous write, one row per message name and direction, and
+writes the remainder when the peer disconnects. A connection's windows are
+contiguous, never overlap and start on distinct milliseconds, so no two rows
+describe the same traffic. Both tables are append-only `MergeTree` with
+`non_replicated_deduplication_window`: a retried insert resends the identical
+batch, which ClickHouse drops, so the tables can be summed without `FINAL`. A
+window with no traffic writes nothing. The per-peer API counts come from the
+same counters.
+
+Only peers that complete the status exchange are recorded in either table.
+Connections that fail it, mostly peers of other networks found by discovery,
+write nothing.
+
+So a silent peer has no rows, which looks the same as no peer. `peer_sessions`
+tells them apart: one row per connection, written when it ends, with its
+connect and disconnect times and how it ended:
+
+- `sensor`: the sensor's handler rejected a message and returned an error.
+  `reason` is that error. A failed write to the peer is not the sensor's doing.
+- `peer`: the peer sent a devp2p disconnect. `reason` is its disconnect reason,
+  `unknown disconnect reason N` for a code devp2p doesn't name, or
+  `invalid disconnect reason` for a malformed one.
+- `network`: the connection closed, timed out or failed a write without a
+  disconnect message, so either side may have caused it.
+
+The reason comes from the p2p server's drop event, which follows the eth
+protocol's return, so the session is held until then. The sensor ended a session
+only if the reason is its own handler's error: a handler that fails because the
+peer had already gone reports the peer's reason instead.
+
+On shutdown the sensor disconnects its peers with `client quitting` and stops the
+p2p server, and keeps recording drops until every connection has finished and
+every session has its drop event. The whole shutdown, including stopping the
+server, shares one 5s budget before the database closes, so with a healthy
+database buffered rows are flushed within a container stop's grace period; a
+second interrupt cuts that 5s peer shutdown short, but not the final database
+flush (see [The sensor's own identity](#the-sensors-own-identity)). Sessions the
+sensor ended this way are written as ended by the sensor with reason `sensor
+stopped`; a peer that leaves on its own during shutdown keeps its reason. The drop
+event carries only the reason's text, so a peer that itself sends `client
+quitting` during shutdown is recorded as `sensor stopped` too. Anything still
+unresolved is then written before the database closes: a message the sensor
+rejected keeps its error; otherwise as `sensor stopped` if it ended during
+shutdown, from the protocol's own error, or `no drop event`.
+
+Sessions open when the sensor crashes or is killed are never written; their
+traffic up to the last flush is in `peer_messages`.
+
+Sent counts are taken when the write is attempted. Both tables are off by default
+(`--write-peer-messages`, `--write-peer-sessions`).
+
+### The sensor's own identity
+
+Sensors peer with each other, so every sensor shows up in the others' `peers`,
+`peer_messages` and `peer_sessions` like any other node. A sensor that
+rebroadcasts blocks or transaction hashes is also a source in the others'
+`block_events` and `tx_events`, so a sensor relaying to another can set its
+first-seen time; the first-seen rollups keep no `node_id` and cannot be filtered
+afterwards. With `--write-sensor` (off by default) each sensor writes its own
+node ID, enode URL, polycli version and network ID to `sensors` at startup, on
+every `--peer-snapshot-interval` and when it shuts down, so other sensors' rows
+can be filtered out by node ID:
+
+```sql
+node_id NOT IN (SELECT node_id FROM sensors)
+```
+
+Sensors of other networks connect too, but fail the status exchange, so they
+only appear in `peers` snapshots taken during it, and in `peers_current` built
+from them. Each network's database lists only its own sensors, so for those
+tables the filter has to read every network's `sensors` table:
+
+```sql
+node_id NOT IN (SELECT node_id FROM <network_a>.sensors
+                UNION ALL SELECT node_id FROM <network_b>.sensors)
+```
+
+The table is `ReplacingMergeTree(seen_at)` on `(sensor_id, node_id)`: read it with
+`FINAL` for one row per identity with its latest `seen_at`, which is when that
+sensor last queued a row that reached the database; rows dropped during a database
+outage leave it older than the sensor's last write. It is not a history of runs: a
+restart with the same key replaces the row, so `started_at` is only the latest
+run's start. To list sensors, group by `sensor_id` with `argMax(..., seen_at)`: a
+sensor whose key changed has a row per node ID. The `NOT IN` filters above only
+need the set of node IDs, so they need no `FINAL`.
+
+On SIGINT or SIGTERM the sensor queues a shutdown row as soon as shutdown
+finishes, within the 5s shutdown budget above. It goes out in the next periodic
+flush, or at the latest when the database closes; with a healthy ClickHouse that
+lands within a container stop's grace period. If inserts are failing, each flush
+makes up to 3 attempts, and the shutdown row can wait behind a flush that is
+already retrying, so it can take about twice one flush. How long an attempt takes
+depends on the failure: a refused connection fails at once; an unreachable host
+fails at the dial timeout (5s per host in the DSN by default, or its
+`dial_timeout`), and so does a server that accepts connections but never completes
+the handshake, about 15s per flush with one host; only an already-open pooled
+connection that hangs mid-insert holds an attempt for the full 30s, up to 90s per
+flush. Docker's default 10s stop grace period is shorter than all but the first
+case. A grace period that ends first loses the shutdown row, and a second
+interrupt does not cut the final flush short: only a signal the sensor does not
+handle stops it. SIGKILL, an OOM kill, a signal the sensor does not handle (such
+as SIGHUP or SIGQUIT) or a panic outside the main goroutine writes no shutdown row
+at all, and also loses rows still waiting in the batcher (flushed every
+`--clickhouse-flush-interval`); a panic in the main goroutine after startup still
+runs the shutdown. In those cases `seen_at` can be more than one
+`--peer-snapshot-interval` before the sensor stopped.
+
+A row lost to a database outage is replaced by the next snapshot. The URL
+follows the address NAT discovers after startup, so the startup row can hold a
+local address; read the URL with `FINAL` or `argMax(url, seen_at)`, not `any`.
+The shutdown row keeps the URL from the last snapshot, since the p2p server has
+stopped by then.
+
+The table is kept forever, so a node ID that has written a row stays excluded even
+if its sensor stops refreshing it (restarted with the same key but without
+`--write-sensor`, or a long outage), and a sensor whose key changes stays excluded
+from older data under its previous node ID. A sensor run without `--key` or
+`--key-file`, or whose `--key-file` is on storage that does not survive a restart,
+gets a new node ID on every run. With `--write-sensor` that is a new row per run;
+without it, the new node ID is never excluded. A missing `--key-file` on
+persistent storage is created with a new key, which later runs load, so the node
+ID changes only once.
 
 ### Write volume
 
 Batch sizes are per table (`chBlockBatch` and friends): 5,000 blocks, 5,000 bodies,
 20,000 block-txs, 50,000 block events, 20,000 transactions, 50,000 tx events,
-2,000 peers — and `block_total_difficulty` reuses the 5,000 of bodies, its rows
+2,000 peers, 50,000 peer messages, 2,000 peer sessions, 100 sensor rows — and `block_total_difficulty` reuses the 5,000 of bodies, its rows
 being at most one per block, the same cardinality.
 
 `tx_events` is the volume driver, and only its `hash_announce` rows are: every peer

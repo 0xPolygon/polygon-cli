@@ -14,6 +14,8 @@ import (
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/rs/zerolog/log"
+
+	"github.com/0xPolygon/polygon-cli/p2p/bortx"
 )
 
 // JSONDatabase outputs data as JSON to stdout.
@@ -26,6 +28,9 @@ type JSONDatabase struct {
 	shouldWriteTransactions      bool
 	shouldWriteTransactionEvents bool
 	shouldWritePeers             bool
+	shouldWritePeerMessages      bool
+	shouldWritePeerSessions      bool
+	shouldWriteSensor            bool
 }
 
 // JSONDatabaseOptions is used when creating a NewJSONDatabase.
@@ -38,6 +43,9 @@ type JSONDatabaseOptions struct {
 	ShouldWriteTransactions      bool
 	ShouldWriteTransactionEvents bool
 	ShouldWritePeers             bool
+	ShouldWritePeerMessages      bool
+	ShouldWritePeerSessions      bool
+	ShouldWriteSensor            bool
 }
 
 // NewJSONDatabase creates a new JSONDatabase instance.
@@ -50,6 +58,9 @@ func NewJSONDatabase(opts JSONDatabaseOptions) Database {
 		shouldWriteTransactions:      opts.ShouldWriteTransactions,
 		shouldWriteTransactionEvents: opts.ShouldWriteTransactionEvents,
 		shouldWritePeers:             opts.ShouldWritePeers,
+		shouldWritePeerMessages:      opts.ShouldWritePeerMessages,
+		shouldWritePeerSessions:      opts.ShouldWritePeerSessions,
+		shouldWriteSensor:            opts.ShouldWriteSensor,
 	}
 }
 
@@ -127,6 +138,47 @@ type JSONPeer struct {
 	TimeLastSeen time.Time `json:"time_last_seen"`
 }
 
+// JSONPeerMessages is one message type in one direction over a traffic window.
+type JSONPeerMessages struct {
+	Type        string    `json:"type"`
+	SensorID    string    `json:"sensor_id"`
+	NodeID      string    `json:"node_id"`
+	WindowStart time.Time `json:"window_start"`
+	WindowEnd   time.Time `json:"window_end"`
+	Direction   string    `json:"direction"`
+	Msg         string    `json:"msg"`
+	Messages    uint64    `json:"messages"`
+	Packets     uint64    `json:"packets"`
+	Bytes       uint64    `json:"bytes"`
+}
+
+// JSONPeerSession is an ended peer session.
+type JSONPeerSession struct {
+	Type           string    `json:"type"`
+	SensorID       string    `json:"sensor_id"`
+	NodeID         string    `json:"node_id"`
+	Name           string    `json:"name"`
+	URL            string    `json:"url"`
+	Inbound        bool      `json:"inbound"`
+	EthVersion     uint      `json:"eth_version"`
+	ConnectedAt    time.Time `json:"connected_at"`
+	DisconnectedAt time.Time `json:"disconnected_at"`
+	Initiator      string    `json:"initiator"`
+	Reason         string    `json:"reason"`
+}
+
+// JSONSensor is the sensor's own identity.
+type JSONSensor struct {
+	Type      string    `json:"type"`
+	SensorID  string    `json:"sensor_id"`
+	NodeID    string    `json:"node_id"`
+	URL       string    `json:"url"`
+	Version   string    `json:"version"`
+	NetworkID uint64    `json:"network_id"`
+	StartedAt time.Time `json:"started_at"`
+	SeenAt    time.Time `json:"seen_at"`
+}
+
 // Write safely outputs JSON to stdout.
 func (j *JSONDatabase) Write(v any) {
 	data, err := json.Marshal(v)
@@ -139,9 +191,9 @@ func (j *JSONDatabase) Write(v any) {
 }
 
 // WriteBlock writes the block and the block event as JSON.
-func (j *JSONDatabase) WriteBlock(_ context.Context, peer *enode.Node, block *types.Block, td *big.Int, tfs time.Time) {
+func (j *JSONDatabase) WriteBlock(_ context.Context, peer *enode.Node, block *types.Block, txs *bortx.Body, td *big.Int, tfs time.Time) {
 	j.writeBlockEvent(peer, block, tfs)
-	j.writeBlock(block, td, tfs)
+	j.writeBlock(block, txs, td, tfs)
 }
 
 func (j *JSONDatabase) writeBlockEvent(peer *enode.Node, block *types.Block, tfs time.Time) {
@@ -160,7 +212,7 @@ func (j *JSONDatabase) writeBlockEvent(peer *enode.Node, block *types.Block, tfs
 	j.Write(event)
 }
 
-func (j *JSONDatabase) writeBlock(block *types.Block, td *big.Int, tfs time.Time) {
+func (j *JSONDatabase) writeBlock(block *types.Block, txs *bortx.Body, td *big.Int, tfs time.Time) {
 	if !j.ShouldWriteBlocks() {
 		return
 	}
@@ -176,7 +228,7 @@ func (j *JSONDatabase) writeBlock(block *types.Block, td *big.Int, tfs time.Time
 		GasUsed:         block.GasUsed(),
 		Difficulty:      block.Difficulty().String(),
 		TotalDifficulty: td.String(),
-		TxCount:         len(block.Transactions()),
+		TxCount:         len(txs.Hashes),
 		UncleCount:      len(block.Uncles()),
 		TimeFirstSeen:   tfs,
 	}
@@ -253,8 +305,15 @@ func (j *JSONDatabase) WriteBlockHashFirstSeen(ctx context.Context, peer *enode.
 	})
 }
 
+// WriteBlockBodyArrival does nothing. The JSON backend records a body only once
+// it has been checked against its header, in WriteBlockBody, which carries the
+// time the body arrived; a body that fails the check or whose header never
+// arrives is not recorded.
+func (j *JSONDatabase) WriteBlockBodyArrival(ctx context.Context, ann BlockAnnouncement, tfs time.Time) {
+}
+
 // WriteBlockBody writes the block body as JSON.
-func (j *JSONDatabase) WriteBlockBody(ctx context.Context, body *eth.BlockBody, ann BlockAnnouncement, tfs time.Time) {
+func (j *JSONDatabase) WriteBlockBody(ctx context.Context, body *eth.BlockBody, txs *bortx.Body, ann BlockAnnouncement, tfs time.Time) {
 	hash := ann.Hash
 	if !j.ShouldWriteBlocks() {
 		return
@@ -264,7 +323,7 @@ func (j *JSONDatabase) WriteBlockBody(ctx context.Context, body *eth.BlockBody, 
 		"type":            "block_body",
 		"sensor_id":       j.sensorID,
 		"hash":            hash.Hex(),
-		"tx_count":        body.Transactions.Len(),
+		"tx_count":        len(txs.Hashes),
 		"uncle_count":     body.Uncles.Len(),
 		"time_first_seen": tfs,
 	}
@@ -356,6 +415,68 @@ func (j *JSONDatabase) WritePeers(ctx context.Context, peers []*p2p.Peer, tls ti
 	}
 }
 
+// WritePeerMessages writes one JSON record per message type in the window.
+func (j *JSONDatabase) WritePeerMessages(ctx context.Context, peer *enode.Node, window PeerMessageWindow) {
+	if !j.ShouldWritePeerMessages() {
+		return
+	}
+
+	nodeID := peer.ID().String()
+	for key, counts := range window.Counts {
+		j.Write(JSONPeerMessages{
+			Type:        "peer_messages",
+			SensorID:    j.sensorID,
+			NodeID:      nodeID,
+			WindowStart: window.Start,
+			WindowEnd:   window.End,
+			Direction:   key.Direction,
+			Msg:         key.Name,
+			Messages:    counts.Messages,
+			Packets:     counts.Packets,
+			Bytes:       counts.Bytes,
+		})
+	}
+}
+
+// WritePeerSession writes an ended peer session as JSON.
+func (j *JSONDatabase) WritePeerSession(ctx context.Context, session PeerSession) {
+	if !j.ShouldWritePeerSessions() {
+		return
+	}
+
+	j.Write(JSONPeerSession{
+		Type:           "peer_session",
+		SensorID:       j.sensorID,
+		NodeID:         session.NodeID,
+		Name:           session.Name,
+		URL:            session.URL,
+		Inbound:        session.Inbound,
+		EthVersion:     session.EthVersion,
+		ConnectedAt:    session.ConnectedAt,
+		DisconnectedAt: session.DisconnectedAt,
+		Initiator:      session.Initiator,
+		Reason:         session.Reason,
+	})
+}
+
+// WriteSensor writes the sensor's own identity as JSON.
+func (j *JSONDatabase) WriteSensor(ctx context.Context, sensor SensorInfo) {
+	if !j.ShouldWriteSensor() {
+		return
+	}
+
+	j.Write(JSONSensor{
+		Type:      "sensor",
+		SensorID:  j.sensorID,
+		NodeID:    sensor.NodeID,
+		URL:       sensor.URL,
+		Version:   sensor.Version,
+		NetworkID: sensor.NetworkID,
+		StartedAt: sensor.StartedAt,
+		SeenAt:    sensor.SeenAt,
+	})
+}
+
 // HasBlock always returns true to avoid unnecessary parent block fetching for JSON output.
 func (j *JSONDatabase) HasBlock(ctx context.Context, hash common.Hash) bool {
 	return false
@@ -399,6 +520,21 @@ func (j *JSONDatabase) ShouldWriteTransactionEvents() bool {
 // ShouldWritePeers returns the configured value.
 func (j *JSONDatabase) ShouldWritePeers() bool {
 	return j.shouldWritePeers
+}
+
+// ShouldWritePeerMessages returns the configured value.
+func (j *JSONDatabase) ShouldWritePeerMessages() bool {
+	return j.shouldWritePeerMessages
+}
+
+// ShouldWritePeerSessions returns the configured value.
+func (j *JSONDatabase) ShouldWritePeerSessions() bool {
+	return j.shouldWritePeerSessions
+}
+
+// ShouldWriteSensor returns the configured value.
+func (j *JSONDatabase) ShouldWriteSensor() bool {
+	return j.shouldWriteSensor
 }
 
 // NodeList returns an empty list as JSON database doesn't store nodes.
