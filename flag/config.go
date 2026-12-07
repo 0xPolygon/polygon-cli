@@ -254,7 +254,7 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 			return fmt.Errorf("config %s: %w", qualified(sections[key], key), err)
 		}
 		if f.Deprecated != "" && !mustCountAsGiven(f) {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Flag --%s has been deprecated, %s\n", f.Name, f.Deprecated)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Flag --%s has been deprecated, %s\n", f.Name, f.Deprecated)
 		}
 		_ = flags.SetAnnotation(f.Name, configSetAnnotation, []string{"true"})
 	}
