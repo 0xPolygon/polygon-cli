@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/0xPolygon/polygon-cli/flag"
 	"github.com/0xPolygon/polygon-cli/internal/heimdall/cmdutil"
 	"github.com/0xPolygon/polygon-cli/internal/heimdall/render"
 )
@@ -49,7 +50,7 @@ func newListCmd() *cobra.Command {
 			// explicitly set. The hint catalogue is generic; we emit it
 			// here so users who hit /clerk/event-records/list without a
 			// limit understand why the result set is shaped as it is.
-			limitSet := cmd.Flags().Changed("limit")
+			limitSet := flag.IsSet(cmd, "limit")
 			if !limitSet {
 				_ = render.WriteHint(cmd.ErrOrStderr(), render.HintPaginationLimit, opts)
 			}

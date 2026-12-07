@@ -33,8 +33,7 @@ var MonitorV2Cmd = &cobra.Command{
 	Long:  usage,
 	PreRunE: func(cmd *cobra.Command, args []string) (err error) {
 		// Set default verbosity to Error level (300) if not explicitly set by user
-		verbosityFlag := cmd.Flag("verbosity")
-		if verbosityFlag != nil && !verbosityFlag.Changed {
+		if !flag.IsSet(cmd, "verbosity") {
 			util.SetLogLevel(300) // Error level
 		}
 

@@ -34,7 +34,7 @@ polycli p2p crawl nodes.json \
 ## Flags
 
 ```bash
-  -b, --bootnodes string               comma separated nodes used for bootstrapping. At least one bootnode is
+  -b, --bootnodes strings              comma separated nodes used for bootstrapping. At least one bootnode is
                                        required, so other nodes in the network can discover each other
   -d, --database string                node database for updating and storing client information
       --discovery-dns string           enable EIP-1459, DNS Discovery to recover node list from given ENRTree
