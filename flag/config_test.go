@@ -65,6 +65,8 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	sensor.MarkFlagsMutuallyExclusive("key-file", "key")
 	f.Duration("old-ttl", 0, "old ttl")
 	_ = f.MarkDeprecated("old-ttl", "use --ttl")
+	f.StringSlice("old-nodes", []string{"old"}, "old nodes")
+	_ = f.MarkDeprecated("old-nodes", "use --bootnodes")
 	f.StringVar(&s.chain, "chain", "", "chain")
 	f.BoolVar(&s.mainnet, "mainnet", false, "mainnet shortcut")
 	MarkConfigExclusive(f, "chain", "mainnet")
@@ -75,6 +77,8 @@ func newTestCommand(cfg *Config) (*cobra.Command, *testSettings) {
 	fund.Flags().Int("number", 0, "number")
 	fund.Flags().String("seed", "", "seed")
 	fund.MarkFlagsOneRequired("number", "seed")
+	fund.Flags().StringSlice("addresses", nil, "addresses")
+	fund.MarkFlagsMutuallyExclusive("addresses", "number")
 	fund.Flags().Int("from", 0, "from")
 	fund.Flags().Int("to", 0, "to")
 	fund.MarkFlagsRequiredTogether("from", "to")
@@ -268,6 +272,68 @@ func TestApplyConfigWarnsAboutDeprecatedFlags(t *testing.T) {
 	}
 }
 
+func TestApplyConfigClearsListsGivenAsEmptyWithAWarning(t *testing.T) {
+	root, s := newTestCommand(loadConfig(t, "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: []\n"))
+	stderr := new(bytes.Buffer)
+	root.SetErr(stderr)
+	root.SetArgs([]string{"p2p", "sensor"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.nodes) != 0 {
+		t.Errorf("bootnodes = %q, want the default cleared", s.nodes)
+	}
+	if want := "config p2p.sensor.bootnodes: empty list, so --bootnodes has no values instead of its default [default]"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+
+	root, _ = newTestCommand(loadConfig(t, "fund:\n  addresses: []\n  number: 3\n"))
+	stderr.Reset()
+	root.SetErr(stderr)
+	root.SetArgs([]string{"fund"})
+	if err := root.Execute(); err != nil {
+		t.Errorf("an empty list next to its mutually exclusive partner: %v", err)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want no warning when the default is already empty", stderr.String())
+	}
+
+	root, _ = newTestCommand(loadConfig(t, "p2p:\n  sensor:\n    sensor-id: x\n    old-nodes: []\n"))
+	stderr.Reset()
+	root.SetErr(stderr)
+	root.SetArgs([]string{"p2p", "sensor"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr.String(), "deprecated") || !strings.Contains(stderr.String(), "--old-nodes has no values") {
+		t.Errorf("stderr = %q, want the cleared-default warning and no deprecation notice for an empty list", stderr.String())
+	}
+
+	required := &cobra.Command{Use: "tool", RunE: func(*cobra.Command, []string) error { return nil }}
+	required.Flags().StringSlice("names", []string{"a"}, "names")
+	_ = required.MarkFlagRequired("names")
+	cfg := loadConfig(t, "tool:\n  names: []\n")
+	root = &cobra.Command{Use: "polycli", PersistentPreRunE: func(cmd *cobra.Command, _ []string) error { return ApplyConfig(cmd, cfg) }}
+	root.AddCommand(required)
+	root.SetOut(new(bytes.Buffer))
+	stderr.Reset()
+	root.SetErr(stderr)
+	root.SetArgs([]string{"tool"})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "--names is required: give at least one item") {
+		t.Errorf("empty list for a required flag: err = %v, want the required-list error", err)
+	}
+	if strings.Contains(stderr.String(), "has no values") {
+		t.Errorf("stderr = %q, want no cleared-default warning for a required flag that isn't cleared", stderr.String())
+	}
+	merged := "x-d: &d\n  bootnodes: [enode://a]\np2p:\n  sensor:\n    <<: *d\n    sensor-id: x\n    bootnodes: []\n"
+	if s := mustRun(t, merged); len(s.nodes) != 0 {
+		t.Errorf("bootnodes = %q, want an explicit empty list to override the merged one", s.nodes)
+	}
+	if _, err := run(t, "p2p:\n  sensor:\n    sensor-id: x\n    port: []\n"); err == nil || !strings.Contains(err.Error(), "takes a single value") {
+		t.Errorf("empty list for a single-value flag: err = %v, want an error", err)
+	}
+}
+
 func TestApplyConfigFillsOneRequiredGroups(t *testing.T) {
 	if _, err := runCommand(t, "", "fund"); err == nil {
 		t.Fatal("fund ran without any flag of its one-required group")
@@ -278,14 +344,14 @@ func TestApplyConfigFillsOneRequiredGroups(t *testing.T) {
 }
 
 func TestIsSet(t *testing.T) {
-	root, _ := newTestCommand(loadConfig(t, "verbosity: debug\np2p:\n  sensor:\n    sensor-id: x\n    rpc: https://config\n"))
+	root, _ := newTestCommand(loadConfig(t, "verbosity: debug\np2p:\n  sensor:\n    sensor-id: x\n    rpc: https://config\n    bootnodes: []\n"))
 	sensor, _, err := root.Find([]string{"p2p", "sensor"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := map[string]bool{}
 	sensor.RunE = func(cmd *cobra.Command, _ []string) error {
-		for _, name := range []string{"verbosity", "sensor-id", "rpc", "port", "ttl", "missing"} {
+		for _, name := range []string{"verbosity", "sensor-id", "rpc", "port", "ttl", "bootnodes", "missing"} {
 			got[name] = IsSet(cmd, name)
 		}
 		return nil
@@ -294,7 +360,7 @@ func TestIsSet(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{"verbosity": true, "sensor-id": true, "rpc": true, "port": true, "ttl": false, "missing": false}
+	want := map[string]bool{"verbosity": true, "sensor-id": true, "rpc": true, "port": true, "ttl": false, "bootnodes": false, "missing": false}
 	for name, w := range want {
 		if got[name] != w {
 			t.Errorf("IsSet(%s) = %v, want %v", name, got[name], w)
@@ -392,7 +458,6 @@ func TestApplyConfigErrors(t *testing.T) {
 		{"bad value", "p2p:\n  sensor:\n    sensor-id: x\n    port: abc\n", "config p2p.sensor.port"},
 		{"null value", "p2p:\n  sensor:\n    sensor-id: x\n    rpc:\n", "config p2p.sensor.rpc: has no value"},
 		{"null list item", "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: [enode://a, ~]\n", "list items must be values"},
-		{"empty list", "p2p:\n  sensor:\n    sensor-id: x\n    bootnodes: []\n", "is an empty list"},
 		{"section is not a map", "p2p:\n  sensor: 5\n", `config section "p2p.sensor" must be a map`},
 	}
 	for _, tt := range tests {
