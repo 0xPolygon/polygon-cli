@@ -310,16 +310,20 @@ func TestApplyConfigClearsListsGivenAsEmptyWithAWarning(t *testing.T) {
 	}
 
 	required := &cobra.Command{Use: "tool", RunE: func(*cobra.Command, []string) error { return nil }}
-	required.Flags().StringSlice("names", nil, "names")
+	required.Flags().StringSlice("names", []string{"a"}, "names")
 	_ = required.MarkFlagRequired("names")
 	cfg := loadConfig(t, "tool:\n  names: []\n")
 	root = &cobra.Command{Use: "polycli", PersistentPreRunE: func(cmd *cobra.Command, _ []string) error { return ApplyConfig(cmd, cfg) }}
 	root.AddCommand(required)
 	root.SetOut(new(bytes.Buffer))
-	root.SetErr(new(bytes.Buffer))
+	stderr.Reset()
+	root.SetErr(stderr)
 	root.SetArgs([]string{"tool"})
 	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "--names is required: give at least one item") {
 		t.Errorf("empty list for a required flag: err = %v, want the required-list error", err)
+	}
+	if strings.Contains(stderr.String(), "has no values") {
+		t.Errorf("stderr = %q, want no cleared-default warning for a required flag that isn't cleared", stderr.String())
 	}
 	merged := "x-d: &d\n  bootnodes: [enode://a]\np2p:\n  sensor:\n    <<: *d\n    sensor-id: x\n    bootnodes: []\n"
 	if s := mustRun(t, merged); len(s.nodes) != 0 {

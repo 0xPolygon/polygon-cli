@@ -329,7 +329,7 @@ func ApplyConfig(cmd *cobra.Command, cfg *Config) error {
 	for _, key := range apply {
 		f := flags.Lookup(key)
 		empty := isEmptyList(f, values[key])
-		if empty && len(f.Value.(pflag.SliceValue).GetSlice()) > 0 {
+		if empty && !isRequired(f) && len(f.Value.(pflag.SliceValue).GetSlice()) > 0 {
 			// Legitimate (no --bootnodes when --discovery-dns finds peers, say)
 			// but easy to render by accident, so clearing a default warns. An
 			// empty default has nothing to clear, so that stays quiet.
