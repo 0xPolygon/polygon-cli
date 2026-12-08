@@ -174,6 +174,36 @@ Two metrics track what is being dropped: `sensor_broadcast_txs_validated`
 Transactions that fail to decode at all never reach validation and are counted
 separately by `sensor_tx_decode_errors`.
 
+## Fork IDs
+
+Peers exchange EIP-2124 fork IDs in the status handshake: a checksum of the
+genesis hash and every fork activated so far, and the block number or
+timestamp of the next scheduled fork. Each node checks a peer's fork ID against
+its own chain config. A hard fork changes the fork ID at its activation, and an
+upgraded node then rejects a peer that advertises the old fork ID with no next
+fork, so a sensor started with only `--fork-id` after a fork only reaches
+nodes that never upgraded.
+
+Set `--fork-next` to the next fork once it is scheduled, keeping `--fork-id`
+at the current fork ID. The sensor then advertises the fork ID an upgraded
+node advertises before the fork, and nodes keep accepting it after the fork
+and after later ones, as a peer that has not reached the fork yet. Nodes that
+never upgraded accept it until they pass the fork on a diverging chain.
+`--fork-id` and `--fork-next` can be updated at any time, not at the fork.
+
+Peers don't need the sensor's fork ID: each peer checks the sensor's fork ID
+against its own chain config and rejects it if their chains are incompatible.
+The sensor logs each peer's `fork_id` and `fork_next`, checks network ID and
+genesis hash, and on its own side:
+
+- Rejects a peer on its fork ID whose latest block is at or past
+  `--fork-next`, since that peer passed the fork without activating it. Only
+  eth/69 peers report their latest block, and a `--fork-next` timestamp is not
+  checked.
+- Warns "Peer expects a different next fork" when a peer on its fork ID
+  advertises another next fork. Upgraded nodes advertise the next fork before
+  it activates, so this catches a wrong or missing `--fork-next` early.
+
 ## Examples
 
 ### Mainnet
@@ -191,6 +221,7 @@ polycli p2p sensor nodes.json \
   --write-tx-events=true \
   --genesis-hash "0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b" \
   --fork-id "22d523b2" \
+  --fork-next 98803800 \
   --rpc "https://polygon-rpc.com" \
   --discovery-dns "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@pos.polygon-peers.io" \
   --pprof \
@@ -213,13 +244,37 @@ polycli p2p sensor amoy-nodes.json \
   --write-txs=true \
   --write-tx-events=true \
   --genesis-hash "0x7202b2b53c5a0836e773e319d18922cc756dd67432f9a1f65352b61f4406c697" \
-  --fork-id "8b7e4175" \
+  --fork-id "dbfe071c" \
   --rpc "https://rpc-amoy.polygon.technology" \
   --discovery-dns "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@amoy.polygon-peers.io" \
   --pprof \
   --verbosity 700 \
   --pretty-logs=true \
   --database "json"
+```
+
+### Config File
+
+The same flags can be set in a config file under `p2p.sensor` (see the config
+file section of the polycli README), and run with
+`polycli --config sensor.yaml p2p sensor nodes.json`:
+
+```yaml
+p2p:
+  sensor:
+    sensor-id: "sensor-amoy"
+    network-id: 80002
+    genesis-hash: "0x7202b2b53c5a0836e773e319d18922cc756dd67432f9a1f65352b61f4406c697"
+    fork-id: "dbfe071c"
+    bootnodes:
+      - "enode://b8f1cc9c5d4403703fbf377116469667d2b1823c0daf16b7250aa576bacf399e42c3930ccfcb02c5df6879565a2b8931335565f0e8d3f8e72385ecf4a4bf160a@3.36.224.80:30303"
+      - "enode://8729e0c825f3d9cad382555f3e46dcff21af323e89025a0e6312df541f4a9e73abfa562d64906f5e59c51fe6f0501b3e61b07979606c56329c020ed739910759@54.194.245.5:30303"
+    discovery-dns: "enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@amoy.polygon-peers.io"
+    write-blocks: true
+    write-block-events: true
+    write-txs: true
+    write-tx-events: true
+    database: "json"
 ```
 
 [mainnet-genesis]: https://github.com/0xPolygon/bor/blob/master/builder/files/genesis-mainnet-v1.json
@@ -231,7 +286,7 @@ polycli p2p sensor amoy-nodes.json \
 ```bash
       --api-port uint                        port API server will listen on (default 8080)
       --blocks-cache-ttl duration            time to live for block cache entries (0 for no expiration) (default 10m0s)
-  -b, --bootnodes string                     comma separated nodes used for bootstrapping
+  -b, --bootnodes strings                    comma separated nodes used for bootstrapping
       --broadcast-block-hashes               broadcast block hashes to peers
       --broadcast-blocks                     broadcast full blocks to peers
       --broadcast-min-gas-price uint         minimum gas fee cap in wei a transaction must offer to be rebroadcast, matching bor's --miner.gasprice (0 to disable)
@@ -251,6 +306,7 @@ polycli p2p sensor amoy-nodes.json \
       --discovery-dns string                 DNS discovery ENR tree URL
       --discovery-port int                   UDP P2P discovery port (default 30303)
       --fork-id bytesHex                     hex encoded fork ID (omit 0x) (default 22D523B2)
+      --fork-next uint                       block number or timestamp of the next fork after --fork-id, advertised so upgraded nodes keep accepting the sensor after it (see Fork IDs)
       --genesis-hash string                  genesis block hash (default "0xa9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b")
       --heimdall-url string                  heimdall REST URL for the validator set (used to validate blocks before rebroadcast) (default "https://heimdall-api.polygon.technology")
   -h, --help                                 help for sensor

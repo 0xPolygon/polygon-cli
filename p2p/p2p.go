@@ -93,17 +93,18 @@ func ParseNode(source string) (*enode.Node, error) {
 	return enode.New(enode.ValidSchemes, r)
 }
 
-// ParseBootnodes parses the bootnodes string and returns a node slice.
-func ParseBootnodes(bootnodes string) ([]*enode.Node, error) {
-	s := strings.Split(bootnodes, ",")
-
-	nodes := make([]*enode.Node, len(s))
-	var err error
-	for i, record := range s {
-		nodes[i], err = ParseNode(record)
+// ParseBootnodes parses bootnode records, skipping empty ones.
+func ParseBootnodes(bootnodes []string) ([]*enode.Node, error) {
+	nodes := make([]*enode.Node, 0, len(bootnodes))
+	for _, record := range bootnodes {
+		if strings.TrimSpace(record) == "" {
+			continue
+		}
+		node, err := ParseNode(record)
 		if err != nil {
 			return nil, fmt.Errorf("invalid bootstrap node: %v", err)
 		}
+		nodes = append(nodes, node)
 	}
 
 	return nodes, nil

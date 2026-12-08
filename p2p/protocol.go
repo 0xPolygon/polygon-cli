@@ -121,7 +121,11 @@ type EthProtocolOptions struct {
 	SensorID    string
 	NetworkID   uint64
 	Conns       *Conns
-	ForkID      forkid.ID
+	// ForkID is advertised in the status handshake. Peers are not required to
+	// share it: each peer checks it against its own chain config, which rejects
+	// the sensor if their chains are incompatible. The sensor only rejects a
+	// peer on its own fork ID that is past ForkID.Next (see passedNextFork).
+	ForkID forkid.ID
 
 	// Cache configurations
 	RequestsCache ds.LRUOptions
@@ -363,6 +367,23 @@ func (c *conn) statusExchange69(packet *BorStatusPacket69) error {
 	return nil
 }
 
+// checkForkID rejects a peer whose chain diverged at the sensor's next fork,
+// and warns when a peer on the sensor's fork ID expects a different next fork.
+func (c *conn) checkForkID(local, remote forkid.ID, head *uint64) error {
+	if err := passedNextFork(local, remote, head); err != nil {
+		c.logger.Debug().Err(err).Msg("Rejecting peer on a chain that diverged at the next fork")
+		return err
+	}
+	if nextForkDiffers(local, remote) {
+		c.logger.Warn().
+			Str("fork_id", hex.EncodeToString(remote.Hash[:])).
+			Uint64("peer_fork_next", remote.Next).
+			Uint64("fork_next", local.Next).
+			Msg("Peer expects a different next fork; check --fork-next")
+	}
+	return nil
+}
+
 // countMsgReceived increments the Prometheus counter and per-peer message tracking for received messages.
 func (c *conn) countMsgReceived(messageName string, count float64) {
 	c.conns.metrics.messages.WithLabelValues(messageName, string(MsgReceived)).Add(count)
@@ -399,13 +420,14 @@ func (c *conn) readStatus68(packet *StatusPacket68) error {
 	if status.Genesis != packet.Genesis {
 		return fmt.Errorf("genesis mismatch: %v (!= %v)", status.Genesis, packet.Genesis)
 	}
-	if status.ForkID.Hash != packet.ForkID.Hash {
-		return fmt.Errorf("fork ID mismatch: %v (!= %v)", status.ForkID, packet.ForkID)
+	if err := c.checkForkID(packet.ForkID, status.ForkID, nil); err != nil {
+		return err
 	}
 
 	c.logger.Info().
 		Interface("status", status).
 		Str("fork_id", hex.EncodeToString(status.ForkID.Hash[:])).
+		Uint64("fork_next", status.ForkID.Next).
 		Msg("New peer")
 
 	return nil
@@ -433,13 +455,14 @@ func (c *conn) readStatus69(packet *BorStatusPacket69) error {
 	if status.Genesis != packet.Genesis {
 		return fmt.Errorf("genesis mismatch: %v (!= %v)", status.Genesis, packet.Genesis)
 	}
-	if status.ForkID.Hash != packet.ForkID.Hash {
-		return fmt.Errorf("fork ID mismatch: %v (!= %v)", status.ForkID, packet.ForkID)
+	if err := c.checkForkID(packet.ForkID, status.ForkID, &status.LatestBlock); err != nil {
+		return err
 	}
 
 	c.logger.Info().
 		Interface("status", status).
 		Str("fork_id", hex.EncodeToString(status.ForkID.Hash[:])).
+		Uint64("fork_next", status.ForkID.Next).
 		Uint64("earliest_block", status.EarliestBlock).
 		Uint64("latest_block", status.LatestBlock).
 		Msg("New peer")
