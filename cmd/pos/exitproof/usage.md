@@ -57,10 +57,13 @@ cast send \
   "startExitWithBurntTokens(bytes)" \
   "${payload}"
 
-# Step 5: process the exit on L1
+# Step 5: process the exit on L1. Set the gas limit: the WithdrawManager only
+# starts an exit while gasleft() > 800,000 and otherwise succeeds without paying,
+# so an estimated limit processes nothing. Add 350,000 per extra queued exit.
 cast send \
   --rpc-url "${L1_RPC_URL}" \
   --private-key "${PRIVATE_KEY}" \
+  --gas-limit 1100000 \
   "${WITHDRAW_MANAGER_PROXY_ADDRESS}" \
   "processExits(address)" \
   "${POL_TOKEN_ADDRESS}"
