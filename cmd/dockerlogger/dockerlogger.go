@@ -11,11 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/fatih/color"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	"github.com/spf13/cobra"
 )
 
@@ -67,7 +66,7 @@ func dockerlogger(cmd *cobra.Command, args []string) error {
 	}
 
 	// Set up Docker client
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return fmt.Errorf("error initializing Docker client: %v", err)
 	}
@@ -99,7 +98,7 @@ func init() {
 
 // Core functionality functions
 func CreateClient() (*client.Client, error) {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -116,14 +115,14 @@ func InspectNetwork(ctx context.Context, cli *client.Client, networkName string)
 		return network.Inspect{}, fmt.Errorf("docker client cannot be nil")
 	}
 
-	net, err := cli.NetworkInspect(ctx, networkName, network.InspectOptions{
+	res, err := cli.NetworkInspect(ctx, networkName, client.NetworkInspectOptions{
 		Verbose: true,
 	})
 	if err != nil {
 		return network.Inspect{}, fmt.Errorf("failed to inspect network %s: %w", networkName, err)
 	}
 
-	return net, nil
+	return res.Network, nil
 }
 
 func monitorLogs(ctx context.Context, cli *client.Client, networkName string, config *LogConfig) error {
@@ -153,14 +152,14 @@ func monitorLogs(ctx context.Context, cli *client.Client, networkName string, co
 }
 
 func streamContainerLogs(ctx context.Context, cli *client.Client, containerID, containerName string, config *LogConfig) {
-	containerInfo, err := cli.ContainerInspect(ctx, containerID)
+	res, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		fmt.Printf("Error inspecting container %s: %v\n", containerName, err)
 		return
 	}
 
 	serviceName := containerName
-	if labels, exists := containerInfo.Config.Labels["com.docker.compose.service"]; exists {
+	if labels, exists := res.Container.Config.Labels["com.docker.compose.service"]; exists {
 		serviceName = labels
 	}
 
@@ -168,8 +167,7 @@ func streamContainerLogs(ctx context.Context, cli *client.Client, containerID, c
 		return
 	}
 
-	// Update to use container.LogsOptions instead of types.ContainerLogsOptions
-	opts := container.LogsOptions{
+	opts := client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     true,
