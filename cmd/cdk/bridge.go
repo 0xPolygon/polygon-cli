@@ -194,12 +194,7 @@ func bridgeMonitor(cmd *cobra.Command) error {
 		},
 	}
 
-	err = watchNewLogs(ctx, rpcClient, filter)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return watchNewLogs(ctx, rpcClient, filter)
 }
 
 func getBridgeData(bridge bridgeContractInterface) (*BridgeData, error) {

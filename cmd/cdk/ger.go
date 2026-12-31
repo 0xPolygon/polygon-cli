@@ -220,12 +220,7 @@ func gerMonitor(cmd *cobra.Command) error {
 		},
 	}
 
-	err = watchNewLogs(ctx, rpcClient, filter)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return watchNewLogs(ctx, rpcClient, filter)
 }
 
 func getGERData(ger gerContractInterface) (*gerData, error) {
