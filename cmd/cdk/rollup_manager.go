@@ -265,12 +265,7 @@ func rollupManagerMonitor(cmd *cobra.Command) error {
 		},
 	}
 
-	err = watchNewLogs(ctx, rpcClient, filter)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return watchNewLogs(ctx, rpcClient, filter)
 }
 
 func getRollupManagerRollups(cdkArgs parsedCDKArgs, rpcClient *ethclient.Client, rollupManager rollupManagerContractInterface) ([]RollupData, error) {

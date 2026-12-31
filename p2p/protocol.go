@@ -778,7 +778,7 @@ func (c *conn) txAnnouncementLoop() {
 		case <-done:
 			done = nil
 
-		case <-fail:
+		case <-fail: //nolint:errcheck
 			failed = true
 
 		case <-c.closeCh:

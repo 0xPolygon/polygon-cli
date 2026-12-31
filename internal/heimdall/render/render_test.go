@@ -191,7 +191,7 @@ func TestWatchExitsOnCancel(t *testing.T) {
 	start := time.Now()
 	cancel()
 	select {
-	case <-done:
+	case <-done: //nolint:errcheck
 		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 			t.Errorf("watch took %s to cancel, want <100ms", elapsed)
 		}
@@ -220,7 +220,7 @@ func TestWatchDetectsChanges(t *testing.T) {
 	go func() { done <- Watch(ctx, &out, &errOut, 10*time.Millisecond, fn) }()
 	time.Sleep(60 * time.Millisecond)
 	cancel()
-	<-done
+	<-done //nolint:errcheck
 
 	got := out.String()
 	if !strings.Contains(got, "v1") {

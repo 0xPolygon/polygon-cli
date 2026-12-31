@@ -1,9 +1,9 @@
-FROM --platform=$BUILDPLATFORM golang:1.26.10-bookworm
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm
 
 WORKDIR /gen
 
 # https://pkg.go.dev/golang.org/x/tools/cmd/stringer?tab=versions
-ARG STRINGER_VERSION="0.31.0"
+ARG STRINGER_VERSION="0.54.0"
 
 ## Install stringer
 RUN go install golang.org/x/tools/cmd/stringer@v${STRINGER_VERSION}
