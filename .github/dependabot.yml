@@ -11,6 +11,12 @@ updates:
     patterns:
       - "*"
     multi-ecosystem-group: all-deps
+    # Dependabot cannot resolve these two (go-libp2p: it picks a v6.0.23+incompatible tag;
+    # cdk-contracts-tooling: the newer releases no longer hold the imported packages). Each
+    # run fails on them, which keeps the grouped pull request from opening. Bump them by hand.
+    ignore:
+      - dependency-name: "github.com/libp2p/go-libp2p"
+      - dependency-name: "github.com/0xPolygon/cdk-contracts-tooling"
 
   - package-ecosystem: github-actions
     directory: "/"
